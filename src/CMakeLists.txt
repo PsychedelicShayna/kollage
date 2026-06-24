@@ -95,7 +95,7 @@ ecm_target_qml_sources(KQuickImageEditor SOURCES
 
 ecm_target_qml_sources(KQuickImageEditor PRIVATE PATH private SOURCES
     annotations/private/AnimatedLoader.qml
-    annotations/private/BrightnessContrastGammaEffect.qml
+    annotations/private/ColorAdjustmentEffect.qml
     annotations/private/DashedOutline.qml
     annotations/private/Handle.qml
     annotations/private/Outline.qml
