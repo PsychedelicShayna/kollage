@@ -37,6 +37,7 @@ namespace Meta
 struct Delete;
 struct Crop;
 struct Transform;
+struct ColorAdjustment;
 }
 
 using OptTuple = std::tuple<std::optional<Geometry>,
@@ -50,7 +51,8 @@ using OptTuple = std::tuple<std::optional<Geometry>,
                             std::optional<Shadow>,
                             std::optional<Meta::Delete>,
                             std::optional<Meta::Crop>,
-                            std::optional<Meta::Transform>>;
+                            std::optional<Meta::Transform>,
+                            std::optional<Meta::ColorAdjustment>>;
 
 struct Translation {
     // QTransform: m31
@@ -333,6 +335,11 @@ struct Transform {
         return matrix;
     }
 };
+struct ColorAdjustment {
+    COMMON_TRAIT_DEFS(ColorAdjustment)
+    QMatrix4x4 colorMatrix;
+    float gamma = 1.0f; // Gamma isn't linear, so it can't go in the matrix.
+};
 }
 
 #undef COMMON_TRAIT_DEFS
@@ -359,6 +366,7 @@ DEBUG_TRAIT_DEF(Traits::Shadow)
 DEBUG_TRAIT_DEF(Traits::Meta::Delete)
 DEBUG_TRAIT_DEF(Traits::Meta::Crop)
 DEBUG_TRAIT_DEF(Traits::Meta::Transform)
+DEBUG_TRAIT_DEF(Traits::Meta::ColorAdjustment)
 
 DEBUG_DEF(Traits::ImageEffects::Blur)
 DEBUG_DEF(Traits::ImageEffects::Pixelate)

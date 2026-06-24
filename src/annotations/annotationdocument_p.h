@@ -6,6 +6,7 @@
 
 #include "annotationdocument.h"
 #include "history.h"
+#include "coloradjustment.h"
 
 class SelectedItemWrapperPrivate
 {
@@ -54,6 +55,9 @@ public:
     QMatrix4x4 renderTransform;
     // transform for processing annotation input
     QMatrix4x4 inputTransform;
+    // current color matrix
+    QMatrix4x4 colorMatrix;
+
     // The base screenshot image
     QImage baseImage;
     // A cache for a cropped or transformed version of the base image.
@@ -89,6 +93,9 @@ public:
     // want to support expanding the canvas to be larger than the base image in the future. This
     // would require using the a translation to move the base image around in the canvas area.
     void setTransform(const QMatrix4x4 &newTransform);
+
+    // Set the color matrix that should apply to the base and annotation images.
+    void setColorMatrix(const QMatrix4x4 &newColorMatrix);
 
     HistoryItem::shared_ptr popCurrentItem();
 

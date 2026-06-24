@@ -191,6 +191,13 @@ public:
     Q_INVOKABLE void applyTransform(const QMatrix4x4 &matrix);
 
     /*!
+     * \qmlmethod void AnnotationDocument::applyColorAdjustment(matrix4x4 colorMatrix, real gamma)
+     * Apply a color adjustment and combine it with any existing color adjustments.
+     * Gamma is not linear, so it can't go in the matrix.
+     */
+    Q_INVOKABLE void applyColorAdjustment(const QMatrix4x4 &colorMatrix, float gamma = 1.0f);
+
+    /*!
      * \qmlmethod void AnnotationDocument::clearAnnotations()
      * Clear all annotations. Cannot be undone.
      */

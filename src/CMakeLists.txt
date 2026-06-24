@@ -95,6 +95,7 @@ ecm_target_qml_sources(KQuickImageEditor SOURCES
 
 ecm_target_qml_sources(KQuickImageEditor PRIVATE PATH private SOURCES
     annotations/private/AnimatedLoader.qml
+    annotations/private/BrightnessContrastGammaEffect.qml
     annotations/private/DashedOutline.qml
     annotations/private/Handle.qml
     annotations/private/Outline.qml
@@ -112,6 +113,20 @@ target_link_libraries(KQuickImageEditor
     KF6::ConfigCore
     KF6::ConfigGui
     hwy::hwy
+)
+
+qt6_add_shaders(KQuickImageEditor "shaders"
+    BATCHABLE
+    PRECOMPILE
+    OPTIMIZED
+    PREFIX
+        "/qt/qml/org/kde/kquickimageeditor/private/"
+    FILES
+        annotations/private/coloradjustment.vert
+        annotations/private/coloradjustment.frag
+    OUTPUTS
+        coloradjustment.vert.qsb
+        coloradjustment.frag.qsb
 )
 
 target_include_directories(KQuickImageEditor PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/annotations>")

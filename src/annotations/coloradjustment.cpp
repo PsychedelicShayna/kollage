@@ -10,45 +10,120 @@
 
 #include "coloradjustment.h"
 #include <QDebug>
+#include <QRgbaFloat16> // component type for Format_RGBA16F
 #include <QImage>
+#include <QVector3D>
 #include <array>
 
 namespace ColorAdjustment
 {
+template<typename T>
+concept ChannelReqs = std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t> || std::is_same_v<T, float>;
 
-template<typename T>
-    requires(std::numeric_limits<T>::max() <= std::numeric_limits<float>::max())
-constexpr T changeBrightness(T value, float brightness) noexcept
+template<typename Channel_t>
+    requires ChannelReqs<Channel_t>
+constexpr Channel_t changeBrightness(Channel_t channelValue, float brightness) noexcept
 {
-    static constexpr float max = std::numeric_limits<T>::max();
-    auto ret = qBound(0.0, value + brightness * max, max);
-    if constexpr (std::is_integral_v<T>) {
+    static constexpr float min = std::numeric_limits<Channel_t>::lowest();
+    static constexpr float max = std::numeric_limits<Channel_t>::max();
+    auto ret = channelValue + brightness * max;
+    if constexpr (std::is_integral_v<Channel_t>) {
         ret = std::round(ret);
     }
-    return static_cast<T>(ret);
+    return static_cast<Channel_t>(qBound(min, ret, max));
 }
-template<typename T>
-    requires(std::numeric_limits<T>::max() <= std::numeric_limits<float>::max())
-constexpr T changeContrast(T value, float contrast) noexcept
+template<typename Channel_t>
+    requires ChannelReqs<Channel_t>
+constexpr Channel_t changeContrast(Channel_t channelValue, float contrast) noexcept
 {
-    static constexpr float max = std::numeric_limits<T>::max();
+    static constexpr float min = std::numeric_limits<Channel_t>::lowest();
+    static constexpr float max = std::numeric_limits<Channel_t>::max();
     static constexpr float half = max * 0.5;
-    auto ret = qBound(0.0, ((value - half) * (1.0 + contrast)) + half, max);
-    if constexpr (std::is_integral_v<T>) {
+    auto ret = ((channelValue - half) * (1.0 + contrast)) + half;
+    if constexpr (std::is_integral_v<Channel_t>) {
         ret = std::round(ret);
     }
-    return static_cast<T>(ret);
+    return static_cast<Channel_t>(qBound(min, ret, max));
 }
-template<typename T>
-    requires(std::numeric_limits<T>::max() <= std::numeric_limits<float>::max())
-constexpr T changeGamma(T value, float gamma) noexcept
+template<typename Channel_t>
+    requires ChannelReqs<Channel_t>
+constexpr Channel_t changeGamma(Channel_t channelValue, float gamma) noexcept
 {
-    static constexpr float max = std::numeric_limits<T>::max();
-    auto ret = qBound(0.0, std::pow(value / max, 1.0 / std::pow(5.0, gamma)) * max, max);
-    if constexpr (std::is_integral_v<T>) {
+    static constexpr float min = std::numeric_limits<Channel_t>::lowest();
+    static constexpr float max = std::numeric_limits<Channel_t>::max();
+    auto ret = std::pow(channelValue / max, 1.0 / std::pow(5.0, gamma)) * max;
+    if constexpr (std::is_integral_v<Channel_t>) {
         ret = std::round(ret);
     }
-    return static_cast<T>(ret);
+    return static_cast<Channel_t>(qBound(min, ret, max));
+}
+
+static constexpr size_t floatBits = sizeof(float) << 3;
+static constexpr size_t uint8Bits = sizeof(uint8_t) << 3;
+static constexpr size_t uint16Bits = sizeof(uint16_t) << 3;
+static constexpr uint8_t uint8Max = std::numeric_limits<uint8_t>::max();
+
+static Vector s_bcg{};
+
+template<typename Channel_t>
+    requires ChannelReqs<Channel_t>
+constexpr Channel_t genericChange(Channel_t channelValue) noexcept
+{
+    if (s_bcg.brightness() != 0) {
+        channelValue = changeBrightness(channelValue, s_bcg.brightness());
+    }
+    if (s_bcg.contrast() != 0) {
+        channelValue = changeContrast(channelValue, s_bcg.contrast());
+    }
+    if (s_bcg.gamma() != 0) {
+        channelValue = changeGamma(channelValue, s_bcg.gamma());
+    }
+    return channelValue;
+};
+
+struct UInt8ChangeTable {
+    Vector bcg{0, 0, 0}; // the last set of brightness/contrast/gamma values
+    std::array<uint8_t, uint8Max + 1> array{};
+
+    constexpr void init() noexcept
+    {
+        if (bcg == s_bcg) {
+            return;
+        }
+        bcg = s_bcg;
+        for (uint8_t channelValue = 0; channelValue <= uint8Max; ++channelValue) {
+            array[channelValue] = genericChange(channelValue);
+        }
+    }
+};
+static UInt8ChangeTable s_uint8ChangeTable{};
+
+constexpr uint8_t uint8Change(uint8_t channelValue) noexcept
+{
+    return s_uint8ChangeTable.array[channelValue];
+}
+
+template<typename Channel_t, typename Invokable>
+    requires ChannelReqs<Channel_t>
+constexpr void exec(QImage &image, const Invokable &invokable) noexcept
+{
+    const auto pf = image.pixelFormat();
+    const size_t channelCount = pf.channelCount();
+    const size_t totalChannels = image.width() * image.height() * channelCount;
+    Channel_t *data = reinterpret_cast<Channel_t *>(image.bits());
+    if (channelCount == 4 && pf.alphaSize() > 0) {
+        // Skip alpha
+        const size_t alphaOffset = pf.alphaPosition() == QPixelFormat::AtBeginning ? 1 : 0;
+        for (size_t i = alphaOffset; i < totalChannels; i += channelCount) {
+            data[i] = invokable(data[i]);
+            data[i + 1] = invokable(data[i + 1]);
+            data[i + 2] = invokable(data[i + 2]);
+        }
+        return;
+    }
+    for (size_t i = 0; i < totalChannels; ++i) {
+        data[i] = invokable(data[i]);
+    }
 }
 
 /* Applies either brightness, contrast or gamma conversion on the image.
@@ -58,99 +133,96 @@ constexpr T changeGamma(T value, float gamma) noexcept
  * formats can have only 256 values and images usually have many pixels, a
  * conversion table is used for 8-bit channels.
  */
-void adjust(QImage &image, float brightness, float contrast, float gamma)
+void adjust(QImage &image, const Vector &bcg)
 {
-    auto change = [&](auto src) constexpr {
-        if (brightness != 0) {
-            src = changeBrightness(src, brightness);
-        }
-        if (contrast != 0) {
-            src = changeContrast(src, contrast);
-        }
-        if (gamma != 0) {
-            src = changeGamma(src, gamma);
-        }
-        return src;
-    };
+    s_bcg = bcg;
+    const auto format = image.format();
     const auto pf = image.pixelFormat();
     const auto colorModel = pf.colorModel();
     const bool hasAlpha = image.hasAlphaChannel();
+    const bool premultiplied = pf.premultiplied() == QPixelFormat::Premultiplied;
+    const size_t channelCount = pf.channelCount();
     // Support for formats that use color tables.
-    if (colorModel == QPixelFormat::ColorModel::Indexed) {
-        auto colors = image.colorTable();
-        if (hasAlpha) {
-            for (QRgb &color : colors) {
-                uint8_t *data = reinterpret_cast<uint8_t *>(&color);
-                data[0] = change(data[0]);
-                data[1] = change(data[1]);
-                data[2] = change(data[2]);
-                data[3] = change(data[3]);
-            }
-        } else {
-            for (QRgb &color : colors) {
-                uint8_t *data = reinterpret_cast<uint8_t *>(&color);
-                // QRgb's API is for ARGB32, so skip the first channel
-                data[1] = change(data[1]);
-                data[2] = change(data[2]);
-                data[3] = change(data[3]);
-            }
+    // These do not have premultiplied alpha.
+    if (colorModel == QPixelFormat::Indexed) {
+        QList<QRgb> colors = image.colorTable();
+        // We don't use the table because these don't use thousands of colors.
+        for (QRgb &color : colors) {
+            uint8_t *data = reinterpret_cast<uint8_t *>(&color);
+            // QRgb's API is for ARGB32, so skip the first channel
+            data[1] = genericChange(data[1]);
+            data[2] = genericChange(data[2]);
+            data[3] = genericChange(data[3]);
         }
         image.setColorTable(colors);
         return;
     }
-    const size_t channelCount = pf.channelCount();
+    const bool alphaAtBeginning = pf.alphaPosition() == QPixelFormat::AtBeginning;
+    const bool hasFloats = pf.typeInterpretation() == QPixelFormat::FloatingPoint;
     const size_t bitsPerPixel = pf.bitsPerPixel();
     const size_t bitsPerChannel = bitsPerPixel / channelCount;
     // redSize/greenSize/blueSize are reused fields for non-RGB ColorModels.
     const size_t maxChannelBits = std::max({pf.redSize(), pf.greenSize(), pf.blueSize(), pf.blackSize(), pf.alphaSize()});
     // We don't want to deal with formats that have uneven channel sizes,
     // or that don't have an RGB, Alpha or Grayscale color model,
+    // or that have more than 1 channel with premultiplied alpha,
     // or that don't have space for 1 or 4 channels,
     // or that don't have a power of 2 pixel size,
-    // or that have more than 16 bits per channel,
-    // or that have less than 8 bits per channel,
-    // or that don't have premultiplied alpha,
-    // or that are floating point
+    // or that have more than 32 bits per channel,
+    // or that have less than 8 bits per channel
+    bool formatChanged = false;
     if (maxChannelBits != bitsPerChannel //
         || (colorModel != QPixelFormat::RGB //
             && colorModel != QPixelFormat::Alpha //
             && colorModel != QPixelFormat::Grayscale) //
+        || (channelCount > 1 && premultiplied && hasAlpha) //
         || (channelCount != 1 && channelCount != 4) //
         || !std::has_single_bit(bitsPerPixel) //
-        || bitsPerChannel > 16 || bitsPerChannel < 8 //
-        || (pf.premultiplied() == QPixelFormat::NotPremultiplied && hasAlpha)
-        || pf.typeInterpretation() == QPixelFormat::FloatingPoint) {
-        image.convertTo(maxChannelBits > 8 ? QImage::Format_RGBA64_Premultiplied : QImage::Format_ARGB32_Premultiplied);
-    }
-
-    auto exec = [&]<typename Channel_t>(auto func) {
-        const size_t totalChannels = image.width() * image.height() * channelCount;
-        Channel_t *data = reinterpret_cast<Channel_t *>(image.bits());
-        if (hasAlpha || channelCount == 1) {
-            for (size_t i = 0; i < totalChannels; ++i) {
-                data[i] = func(data[i]);
+        || maxChannelBits > floatBits //
+        || maxChannelBits < uint8Bits) {
+        if (hasFloats || maxChannelBits > uint16Bits) {
+            // We don't use 16-bit floats because they aren't a normal built-in
+            // type and you can't use them as a drop in replacement for other
+            // types in template functions.
+            image.convertTo(QImage::Format_RGBX32FPx4);
+        } else if (maxChannelBits > uint8Bits) {
+            if (channelCount == 1) {
+                image.convertTo(QImage::Format_Grayscale16);
+            } else {
+                image.convertTo(QImage::Format_RGBA64);
             }
         } else {
-            const size_t alphaOffset = pf.alphaPosition() == QPixelFormat::AtBeginning ? 1 : 0;
-            for (size_t i = alphaOffset; i < totalChannels; i += channelCount) {
-                data[i] = func(data[i]);
-                data[i + 1] = func(data[i + 1]);
-                data[i + 2] = func(data[i + 2]);
+            if (channelCount == 1) {
+                image.convertTo(QImage::Format_Grayscale8);
+            } else {
+                image.convertTo(alphaAtBeginning ? QImage::Format_ARGB32 : QImage::Format_RGBA8888);
             }
         }
-    };
-    const auto bytesPerChannel = bitsPerChannel >> 3;
-    if (bytesPerChannel == sizeof(uint8_t)) {
-        std::array<uint8_t, 256> table;
-        for (size_t i = 0; i < table.size(); ++i) {
-            table[i] = change(i);
+        formatChanged = true;
+    }
+    // Lambda scope to block out old variables.
+    // Things may have changed because of format conversion.
+    [&image] constexpr noexcept {
+        const auto pf = image.pixelFormat();
+        const size_t channelCount = pf.channelCount();
+        const size_t bitsPerChannel = pf.bitsPerPixel() / channelCount;
+        if (bitsPerChannel == uint8Bits) {
+            // Don't bother with the table if we have a small image.
+            if (image.width() * image.height() * channelCount <= 1024) {
+                exec<uint8_t>(image, genericChange<uint8_t>);
+            } else {
+                s_uint8ChangeTable.init();
+                exec<uint8_t>(image, uint8Change);
+            }
+        } else if (bitsPerChannel == uint16Bits) {
+            exec<uint16_t>(image, genericChange<uint16_t>);
+        } else if (bitsPerChannel == floatBits) {
+            exec<float>(image, genericChange<float>);
         }
-        auto changeUsingTable = [&](uint8_t src) constexpr {
-            return table[src];
-        };
-        exec.operator()<uint8_t>(changeUsingTable);
-    } else if (bytesPerChannel == sizeof(uint16_t)) {
-        exec.operator()<uint16_t>(change);
+    }();
+    // back to the original format
+    if (formatChanged) {
+        image.convertTo(format);
     }
 }
 
