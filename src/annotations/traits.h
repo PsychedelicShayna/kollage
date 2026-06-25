@@ -337,8 +337,6 @@ struct Transform {
 };
 struct ColorAdjustment : public std::variant<QMatrix4x4, float, QList<QVector2D>> {
     COMMON_TRAIT_DEFS(ColorAdjustment)
-    using variant = std::variant<QMatrix4x4, float, QList<QVector2D>>;
-    using variant::variant;
     enum Type : std::size_t {
         LinearMatrix,
         LUT1D,
