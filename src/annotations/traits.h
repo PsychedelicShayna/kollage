@@ -335,10 +335,16 @@ struct Transform {
         return matrix;
     }
 };
-struct ColorAdjustment {
+struct ColorAdjustment : public std::variant<QMatrix4x4, float, QList<QVector2D>> {
     COMMON_TRAIT_DEFS(ColorAdjustment)
-    QMatrix4x4 colorMatrix;
-    float gamma = 1.0f; // Gamma isn't linear, so it can't go in the matrix.
+    using variant = std::variant<QMatrix4x4, float, QList<QVector2D>>;
+    using variant::variant;
+    enum Type : std::size_t {
+        LinearMatrix,
+        LUT1D,
+        LUT3D,
+        NPos = std::variant_npos
+    };
 };
 }
 
