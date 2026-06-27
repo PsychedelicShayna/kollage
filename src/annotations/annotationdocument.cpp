@@ -274,29 +274,29 @@ void AnnotationDocument::applyTransform(const QMatrix4x4 &matrix)
     d->setTransform(transform);
 }
 
-void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &colorMatrix, qreal gamma)
+void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &colorMatrix, float gamma)
 {
-    if (colorMatrix.isIdentity()) {
-        return;
-    }
-    auto combinedMatrix = (d->colorMatrix + matrix) / 2.0f;
-    auto newItem = std::make_shared<HistoryItem>();
-    // NOTE: the order of arguments for operator* is important.
-    // With a different order, the wrong components will be applied.
-    auto &transform = std::get<Traits::Meta::Transform::Opt>(newItem->traits()).emplace(d->transform * combinedMatrix);
-    const auto &undoList = d->history.undoList();
-    for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
-        const auto &item = *it;
-        if (!item) {
-            continue;
-        }
-        if (std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value()) {
-            HistoryItem::setItemRelations(item, newItem);
-            break;
-        }
-    }
-    d->addItem(newItem);
-    d->setColorMatrix(combinedMatrix);
+    // if (colorMatrix.isIdentity()) {
+    //     return;
+    // }
+    // auto combinedMatrix = (d->colorMatrix + matrix) / 2.0f;
+    // auto newItem = std::make_shared<HistoryItem>();
+    // // NOTE: the order of arguments for operator* is important.
+    // // With a different order, the wrong components will be applied.
+    // auto &transform = std::get<Traits::Meta::Transform::Opt>(newItem->traits()).emplace(d->transform * combinedMatrix);
+    // const auto &undoList = d->history.undoList();
+    // for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
+    //     const auto &item = *it;
+    //     if (!item) {
+    //         continue;
+    //     }
+    //     if (std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value()) {
+    //         HistoryItem::setItemRelations(item, newItem);
+    //         break;
+    //     }
+    // }
+    // d->addItem(newItem);
+    // d->setColorMatrix(combinedMatrix);
 }
 
 void AnnotationDocument::clearAnnotations()

@@ -335,14 +335,13 @@ struct Transform {
         return matrix;
     }
 };
-struct ColorAdjustment : public std::variant<QMatrix4x4, float, QList<QVector2D>> {
+struct ColorAdjustment {
     COMMON_TRAIT_DEFS(ColorAdjustment)
-    enum Type : std::size_t {
-        LinearMatrix,
-        LUT1D,
-        LUT3D,
-        NPos = std::variant_npos
-    };
+    // LinearMatrix matrix;
+    // LUT<float, 3, 32> gamma;
+    // Curve rCurve;
+    // Curve gCurve;
+    // Curve bCurve;
 };
 }
 

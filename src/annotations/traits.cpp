@@ -72,14 +72,7 @@ bool Traits::Meta::Transform::isValid() const
 }
 bool Traits::Meta::ColorAdjustment::isValid() const
 {
-    switch (index()) {
-    case ColorAdjustment::LinearMatrix:
-    case ColorAdjustment::LUT1D:
-    case ColorAdjustment::LUT3D:
-        return true;
-    default:
-        return false;
-    }
+    return true;//matrix || gamma || rCurve || gCurve || bCurve;
 }
 
 // Stroke
@@ -775,20 +768,7 @@ QDebug operator<<(QDebug debug, const Traits::Meta::ColorAdjustment &trait)
     debug.nospace();
     debug << "ColorAdjustment" << '(';
     debug << (const void *)&trait;
-    debug << ", ";
-    switch (trait.index()) {
-    case ColorAdjustment::LinearMatrix:
-        debug << std::get<ColorAdjustment::LinearMatrix>(trait);
-        break;
-    case ColorAdjustment::LUT1D:
-        debug << std::get<ColorAdjustment::LUT1D>(trait);
-        break;
-    case ColorAdjustment::LUT3D:
-        debug << std::get<ColorAdjustment::LUT3D>(trait);
-        break;
-    default:
-        break;
-    }
+    
     debug << ')';
     return debug;
 }
