@@ -5,6 +5,8 @@
 #pragma once
 
 #include <QBrush>
+#include <QColorSpace>
+#include <QColorTransform>
 #include <QFont>
 #include <QHash>
 #include <QMatrix4x4>
@@ -326,7 +328,7 @@ struct Crop {
 struct Transform {
     COMMON_TRAIT_DEFS(Transform)
     QMatrix4x4 matrix;
-    operator QTransform () const
+    operator QTransform() const
     {
         return matrix.toTransform();
     }
@@ -337,11 +339,8 @@ struct Transform {
 };
 struct ColorAdjustment {
     COMMON_TRAIT_DEFS(ColorAdjustment)
-    // LinearMatrix matrix;
-    // LUT<float, 3, 32> gamma;
-    // Curve rCurve;
-    // Curve gCurve;
-    // Curve bCurve;
+    QColorSpace colorSpace;
+    QColorTransform transform;
 };
 }
 
