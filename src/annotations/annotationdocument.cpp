@@ -198,6 +198,7 @@ void AnnotationDocument::setBaseImage(const QImage &image)
     float t = 0.5f * (1.0f - s) + brightnessM1P1;
     // clang-format off
     // constructor is column-major
+    //                r,g,b,projection
     QMatrix4x4 matrix{s,0,0,0,
                       0,s,0,0,
                       0,0,s,0,
