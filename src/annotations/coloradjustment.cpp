@@ -25,11 +25,18 @@ concept ChannelType = IsAnyOf<T, uint8_t, uint16_t, qfloat16, float>;
 // of 0.0-1.0 for floating point HDR formats will complicate things immensely.
 template<typename T>
 concept LUTChannelType = IsAnyOf<T, uint8_t, uint16_t>;
+
+// A struct for sharing channel layout info, designed to facilitate compile time
+// code branching.
+// In QImage source code, some formats in the QPixelFormat table will have
+// QPixelFormat::ByteOrder::CurrentSystemEndian, but that's not a problem.
+// The byte order will be resolved to big or little when we need it.
 template<ChannelType C_t,
          uint8_t ChannelCount,
-         QPixelFormat::ByteOrder ByteOrder = QPixelFormat::BigEndian,
+         // defaults for 1 channel, must set these with 4 channels
+         QPixelFormat::ByteOrder ByteOrder = QPixelFormat::CurrentSystemEndian,
          QPixelFormat::AlphaPosition AlphaPosition = QPixelFormat::AtBeginning>
-    requires(ChannelCount == 1 || ChannelCount == 4)
+    requires(ChannelCount == 1 || (ChannelCount == 4 && ByteOrder != QPixelFormat::CurrentSystemEndian))
 struct ChannelInfo {
     using Channel_t = C_t;
     static constexpr auto channelCount = ChannelCount;
