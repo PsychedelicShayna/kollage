@@ -90,9 +90,9 @@ const auto &makeLookupTable(float redScale, float redTranslation, float redAtten
     constexpr ValueItr end = max + 1;
     constexpr size_t tableSize = max + 1;
     using LUT = std::array<C_t, tableSize>;
-    auto transform = std::make_pair(redScale, redTranslation);
+    QVector4D transform{redScale, redTranslation, redAttenuation, globalDivisor};
     // Cache the LUTs so we don't do the same calculations twice.
-    static QHash<decltype(transform), LUT> cache;
+    static QHash<QVector4D, LUT> cache;
     auto it = cache.constFind(transform);
     if (it != cache.cend()) {
         return *it;
