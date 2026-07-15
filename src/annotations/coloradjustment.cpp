@@ -78,24 +78,28 @@ const QColorTransform &colorSpaceTransform(const std::pair<QColorSpace, QColorSp
     return std::get<QColorTransform>(ref);
 }
 
+template<LUTChannelType C_t, size_t Size = std::numeric_limits<C_t>::max() + 1>
+using LookupTable = std::array<C_t, Size>;
+
 // Make a 1D LUT that should be applied to all channels. Unless you reduce the
 // precision, it's not worth it to make a LUT for each channel.
-template<LUTChannelType C_t, bool IsAffine>
-const auto &makeLookupTable(float redScale, float redTranslation, float redAttenuation, float globalDivisor)
+template<LUTChannelType C_t, bool IsAffine, typename LUT = LookupTable<C_t>>
+const LUT &makeLookupTable(float redScale, float redTranslation, float redAttenuation, float globalDivisor)
 {
     using ValueItr = C_t;
     constexpr ValueItr max = std::numeric_limits<C_t>::max();
     constexpr float invMax = 1.0f / max;
     constexpr ValueItr start = 0;
     constexpr ValueItr end = max + 1;
-    constexpr size_t tableSize = max + 1;
-    using LUT = std::array<C_t, tableSize>;
-    QVector4D transform{redScale, redTranslation, redAttenuation, globalDivisor};
+    auto key = std::make_tuple(redScale, redTranslation, redAttenuation, globalDivisor);
+    using Key = decltype(key);
     // Cache the LUTs so we don't do the same calculations twice.
-    static QHash<QVector4D, LUT> cache;
-    auto it = cache.constFind(transform);
+    static QList<std::tuple<Key, LUT>> cache;
+    auto it = std::find_if(cache.cbegin(), cache.cend(), [&key](const auto &tuple) {
+        return key == std::get<Key>(tuple);
+    });
     if (it != cache.cend()) {
-        return *it;
+        return std::get<LUT>(*it);
     }
     LUT lut{};
     for (ValueItr value = start; value < end; ++value) {
@@ -106,7 +110,8 @@ const auto &makeLookupTable(float redScale, float redTranslation, float redAtten
             lut[value] = std::round(std::clamp((v * redScale + redTranslation) / (v * redAttenuation + globalDivisor), 0.0f, 1.0f) * max);
         }
     }
-    return cache[transform] = std::move(lut);
+    const auto &ref = cache.emplaceBack(std::move(key), std::move(lut));
+    return std::get<LUT>(ref);
 }
 
 void exec(QImage &image, const QMatrix4x4 &matrix, const QColorSpace &colorSpace)
