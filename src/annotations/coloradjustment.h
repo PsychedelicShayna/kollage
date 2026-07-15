@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <QColorSpace>
 #include <QObject>
 #include <QImage>
 #include <QMatrix4x4>
@@ -11,7 +12,6 @@
 
 namespace ColorAdjustment
 {
-// Brightness and contrast range from -1.0 to +1.0.
-// Gamma technically doesn't have a set range, but -1.0 to +1.0 is good.
-void adjust(QImage &image, const QMatrix4x4 &matrix, float gamma = 1.0f);
+// Apply a linear RGB matrix and a gamma to the image's colors
+void adjust(QImage &image, const QMatrix4x4 &matrix, const QColorSpace colorSpace = {});
 }

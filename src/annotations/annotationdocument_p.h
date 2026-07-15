@@ -55,8 +55,12 @@ public:
     QMatrix4x4 renderTransform;
     // transform for processing annotation input
     QMatrix4x4 inputTransform;
-    // current color matrix
-    QMatrix4x4 colorMatrix;
+
+    // transform for the image's color channels.
+    // The row order is red, green, blue, projection.
+    QMatrix4x4 colorTransform;
+    // The original color space before any adjustments were made.
+    QColorSpace originalColorSpace;
 
     // The base screenshot image
     QImage baseImage;
@@ -94,8 +98,7 @@ public:
     // would require using the a translation to move the base image around in the canvas area.
     void setTransform(const QMatrix4x4 &newTransform);
 
-    // Set the color matrix that should apply to the base and annotation images.
-    void setColorMatrix(const QMatrix4x4 &newColorMatrix);
+    void setColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace);
 
     HistoryItem::shared_ptr popCurrentItem();
 

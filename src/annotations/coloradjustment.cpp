@@ -9,11 +9,8 @@
 #include <QDebug>
 #include <QImage>
 #include <QRgb>
-#include <QRgba64>
-#include <QRgbaFloat>
 #include <QVector3D>
 #include <array>
-#include <stdfloat>
 
 namespace ColorAdjustment
 {
@@ -23,250 +20,322 @@ concept IsAnyOf = std::disjunction_v<std::is_same<T, Ts>...>;
 template<typename T>
 concept ChannelType = IsAnyOf<T, uint8_t, uint16_t, qfloat16, float>;
 
-template<bool Cond, typename If, typename Else>
-using IfElse = std::conditional_t<Cond, If, Else>;
-static constexpr size_t float32Bits = sizeof(float) << 3;
+// It's not worth it to make lookup tables (LUTs) for any channel type larger
+// than these. Also not worth it for floating point types because values outside
+// of 0.0-1.0 for floating point HDR formats will complicate things immensely.
+template<typename T>
+concept LUTChannelType = IsAnyOf<T, uint8_t, uint16_t>;
+
+template<ChannelType C_t, uint8_t Channels, uint8_t AlphaPos = 0>
+    requires(Channels == 1 || Channels == 4) && (AlphaPos == 0 || AlphaPos == 3)
+struct ChannelInfo {
+    using Channel_t = C_t;
+    static constexpr auto channels = Channels;
+    static constexpr auto alphaPos = AlphaPos;
+    static constexpr auto redPos = AlphaPos == 0 ? 1 : 0;
+};
+template<typename T>
+concept ChannelInfoType = std::same_as<T, ChannelInfo<typename T::Channel_t, T::channels, T::alphaPos>>;
+
 static constexpr size_t uint8Bits = sizeof(uint8_t) << 3;
 static constexpr size_t uint16Bits = sizeof(uint16_t) << 3;
-static constexpr uint16_t float16Range01_0 = std::bit_cast<uint16_t>(0.0f16);
-static constexpr uint16_t float16Range01_1 = std::bit_cast<uint16_t>(1.0f16);
-static constexpr uint16_t float16Range01Diff = float16Range01_1 - float16Range01_0;
+static constexpr size_t float32Bits = sizeof(float) << 3;
 
-enum ApplyFlag : uint8_t {
-    Apply_None = 0,
-    Apply_Matrix = 1,
-    Apply_Gamma = 1 << 1,
-    Apply_ColorSpace = 1 << 2,
-    Apply_Matrix_Gamma = Apply_Matrix | Apply_Gamma,
-    Apply_Matrix_ColorSpace = Apply_Matrix | Apply_ColorSpace,
-    Apply_Gamma_ColorSpace = Apply_Gamma | Apply_ColorSpace,
-    Apply_All = Apply_Matrix | Apply_Gamma | Apply_Gamma,
-};
-using ApplyFlags = std::underlying_type_t<ApplyFlag>;
-
-template<typename T>
-concept LUTChannelType = ChannelType<T> && sizeof(T) <= sizeof(uint16_t);
-
-template<ApplyFlags flags, LUTChannelType C_t>
-inline decltype(auto) makeLookupTable(const QMatrix4x4 &matrix, float gamma) noexcept
+const QColorTransform &colorSpaceTransform(const std::pair<QColorSpace, QColorSpace> &pair)
 {
-    constexpr bool isFloat16 = std::same_as<C_t, qfloat16>;
-    using ValueItr = IfElse<isFloat16, uint16_t, C_t>;
-    constexpr ValueItr max = isFloat16 ? float16Range01Diff : std::numeric_limits<ValueItr>::max();
-    constexpr float invMax = 1.0f / max;
-    constexpr ValueItr start = isFloat16 ? float16Range01_0 : 0;
-    constexpr ValueItr end = (isFloat16 ? float16Range01_1 : max) + 1;
-    constexpr size_t tableSize = (isFloat16 ? float16Range01Diff : max) + 1;
-    std::array<C_t, tableSize> lut{};
-    for (ValueItr value = start; value < end; ++value) {
-        float v = value * invMax;
-        if constexpr (flags & Apply_Matrix) {
-            v = std::clamp(matrix.map(QVector3D(v, v, v))[0], 0.0f, 1.0f);
-        }
-        if constexpr (flags & Apply_Gamma) {
-            v = std::pow(v, gamma);
-        }
-        v = std::round(v * max);
-        if constexpr (isFloat16) {
-            lut[value] = std::bit_cast<qfloat16>(static_cast<ValueItr>(v));
-        } else {
-            lut[value] = v;
-        }
+    // QColorTransforms aren't necessarily cheap to make, so we should cache them.
+    static QList<std::tuple<QColorSpace, QColorSpace, QColorTransform>> cache;
+    auto it = std::find_if(cache.cbegin(), cache.cend(), [&pair](const auto &tuple) {
+        return std::get<0>(tuple) == pair.first && std::get<1>(tuple) == pair.second;
+    });
+    if (it != cache.cend()) {
+        return std::get<QColorTransform>(*it);
     }
-    return lut;
+    const auto &ref = cache.emplaceBack(pair.first, //
+                                        pair.second, //
+                                        pair.first.transformationToColorSpace(pair.second));
+    return std::get<QColorTransform>(ref);
 }
 
-void exec(QImage &image, const QMatrix4x4 &matrix, float gamma, std::span<QRgb> colorTable = {}) {
-    using TransferFunction = QColorSpace::TransferFunction;
-    const auto format = !colorTable.empty() ? QImage::Format_RGB32 : image.format();
+// Make a 1D LUT that should be applied to all channels. Unless you reduce the
+// precision, it's not worth it to make a LUT for each channel.
+template<LUTChannelType C_t, bool IsAffine>
+const auto &makeLookupTable(float redScale, float redTranslation, float redAttenuation, float globalDivisor)
+{
+    using ValueItr = C_t;
+    constexpr ValueItr max = std::numeric_limits<C_t>::max();
+    constexpr float invMax = 1.0f / max;
+    constexpr ValueItr start = 0;
+    constexpr ValueItr end = max + 1;
+    constexpr size_t tableSize = max + 1;
+    using LUT = std::array<C_t, tableSize>;
+    auto transform = std::make_pair(redScale, redTranslation);
+    // Cache the LUTs so we don't do the same calculations twice.
+    static QHash<decltype(transform), LUT> cache;
+    auto it = cache.constFind(transform);
+    if (it != cache.cend()) {
+        return *it;
+    }
+    LUT lut{};
+    for (ValueItr value = start; value < end; ++value) {
+        if constexpr (IsAffine) {
+            lut[value] = std::round(std::clamp(value * invMax * redScale + redTranslation, 0.0f, 1.0f) * max);
+        } else {
+            float v = value * invMax;
+            lut[value] = std::round(std::clamp((v * redScale + redTranslation) / (v * redAttenuation + globalDivisor), 0.0f, 1.0f) * max);
+        }
+    }
+    return cache[transform] = std::move(lut);
+}
+
+void exec(QImage &image, const QMatrix4x4 &matrix, const QColorSpace &colorSpace)
+{
+    const auto originalColorSpace = [&image]() -> QColorSpace {
+        auto cs = image.colorSpace();
+        if (!cs.isValid()) {
+            return QColorSpace::SRgb;
+        }
+        return cs;
+    }();
+    QList<QRgb> colorTable = image.colorTable();
+    const bool isIndexed = !colorTable.empty();
+    // Format_Indexed8 has QPixelFormat::IgnoresAlpha even though
+    // QImage::hasAlphaChannel can be true for Format_Indexed8.
+    // It depends on whether one of the colors has an alpha other than 255.
+    // Format_Indexed8 does not use premultiplied alpha.
+    const auto format = isIndexed //
+        ? (image.hasAlphaChannel() ? QImage::Format_ARGB32 : QImage::Format_RGB32)
+        : image.format();
     const auto pixelFormat = QImage::toPixelFormat(format);
     const size_t channelCount = pixelFormat.channelCount();
     const size_t bitsPerChannel = pixelFormat.bitsPerPixel() / channelCount;
     const size_t totalChannels = !colorTable.empty() //
         ? colorTable.size() * channelCount
         : image.width() * image.height() * channelCount;
-    const auto fromColorSpace = image.colorSpace();
-    auto toColorSpace = fromColorSpace.withTransferFunction(TransferFunction::Linear);
-    toColorSpace = toColorSpace.withTransferFunction(TransferFunction::Gamma, gamma);
-    // cache of all previously generated color space transformations.
-    using ColorTransformCache = QHash<QColorSpace, // original
-                                      QColorTransform>; // to linear
-    static ColorTransformCache colorTransformCache;
-    const QColorTransform &colorTransform = [&] {
-        auto it = colorTransformCache.constFind(colorSpace);
-        if (it != colorTransformCache.cend()) {
-            return it.value();
+
+    auto execLUT = [&]<bool IsAffine, ChannelInfoType Info, LUTChannelType C_t>(std::bool_constant<IsAffine> isAffine, Info info, C_t *data) {
+        auto redScale = matrix(0, 0);
+        auto redTranslation = matrix(0, 3);
+        auto redAttenuation = matrix(3, 0);
+        auto globalDivisor = matrix(3, 3);
+        const bool useLUT = [&] {
+            const auto matrixFlags = matrix.flags();
+            // rotation/shear requires using data from other channels.
+            if (matrixFlags.testAnyFlags(QMatrix4x4::Rotation2D | QMatrix4x4::Rotation)) {
+                return false;
+            }
+            if constexpr (info.channels == 4) {
+                // red scale == green scale == blue scale
+                bool affineOk = (!matrixFlags.testFlag(QMatrix4x4::Scale) || redScale == matrix(1, 1) == matrix(2, 2))
+                    // red translation == green translation == blue translation
+                    && (!matrixFlags.testFlag(QMatrix4x4::Translation) || redTranslation == matrix(1, 3) == matrix(2, 3));
+                if constexpr (isAffine) {
+                    return affineOk;
+                } else {
+                    // red perspective == green perspective == blue perspective
+                    return affineOk && redAttenuation == matrix(3, 1) == matrix(3, 2);
+                }
+            }
+            return true;
+        }();
+        if (!useLUT) {
+            return false;
         }
-        return colorTransformCache[colorSpace] = colorSpace.transformationToColorSpace(linearColorSpace);
-    }();
-    auto execAdjustment = [&]<ApplyFlags flags, ChannelType C_t>(C_t *data)
-    {
-        if constexpr (flags == Apply_None) {
-            return;
+        const auto &lut = makeLookupTable<C_t, IsAffine>(redScale, redTranslation, redAttenuation, globalDivisor);
+        if constexpr (info.channels == 4) {
+            for (size_t i = info.redPos; i < totalChannels; i += info.channels) {
+                data[i] = lut[data[i]];
+                data[i + 1] = lut[data[i + 1]];
+                data[i + 2] = lut[data[i + 2]];
+            }
+        } else {
+            for (size_t i = 0; i < totalChannels; ++i) {
+                data[i] = lut[data[i]];
+            }
         }
+        return true;
+    };
+    auto execMatrix = [&]<bool IsAffine, ChannelInfoType Info, ChannelType C_t>(std::bool_constant<IsAffine> isAffine, Info info, C_t *data) {
+        if constexpr (LUTChannelType<C_t>) {
+            if (execLUT(isAffine, info, data)) {
+                return;
+            }
+        }
+        static constexpr auto max = [] constexpr {
+            if constexpr (std::integral<C_t>) {
+                return std::numeric_limits<C_t>::max();
+            } else {
+                return 1.0f;
+            }
+        }();
+        static constexpr float invMax = [] constexpr {
+            if constexpr (std::integral<C_t>) {
+                return 1.0f / max;
+            } else {
+                return 1.0f;
+            }
+        }();
+        if constexpr (info.channels == 1) {
+            const auto redScale = matrix(0, 0);
+            const auto redTranslation = matrix(0, 3);
+            const auto redCompression = matrix(3, 0);
+            const auto globalDivisor = matrix(3, 3);
+            for (size_t i = 0; i < totalChannels; ++i) {
+                float color = data[i];
+                if constexpr (std::integral<C_t>) {
+                    color *= invMax;
+                }
+                if constexpr (isAffine) {
+                    color = std::clamp(color * redScale + redTranslation, 0.0f, 1.0f);
+                } else {
+                    color = std::clamp((color * redScale + redTranslation) / (color * redCompression + globalDivisor), 0.0f, 1.0f);
+                }
+                if constexpr (std::integral<C_t>) {
+                    color = std::round(color * max);
+                }
+                data[i] = color;
+            }
+        } else if constexpr (info.channels == 4) {
+            for (size_t i = info.redPos; i < totalChannels; i += info.channels) {
+                QVector3D channels(data[i], data[i + 1], data[i + 2]);
+                if constexpr (std::integral<C_t>) {
+                    channels *= invMax;
+                }
+                channels = matrix.map(channels);
+                channels[0] = std::clamp(channels[0], 0.0f, 1.0f);
+                channels[1] = std::clamp(channels[1], 0.0f, 1.0f);
+                channels[2] = std::clamp(channels[2], 0.0f, 1.0f);
+                if constexpr (std::integral<C_t>) {
+                    channels *= max;
+                    channels[0] = std::round(channels[0]);
+                    channels[1] = std::round(channels[1]);
+                    channels[2] = std::round(channels[2]);
+                }
+                data[i] = channels[0];
+                data[i + 1] = channels[1];
+                data[i + 2] = channels[2];
+            }
+        }
+    };
+    auto execChannelInfo = [&]<bool IsAffine, ChannelType C_t>(std::bool_constant<IsAffine> isAffine, C_t *data) {
+        const bool alphaAtBeginning = pixelFormat.alphaPosition() == QPixelFormat::AtBeginning;
         if (channelCount == 1) {
-            if constexpr (LUTChannelType<C_t>) {
-                const auto lut = makeLookupTable<flags, C_t>(matrix, gamma);
-                for (size_t i = 0; i < totalChannels; ++i) {
-                    data[i] = lut[data[i]];
-                }
-            } else {
-                static constexpr auto max = std::numeric_limits<C_t>::max();
-                static constexpr float invMax = 1.0f / max;
-                for (size_t i = 0; i < totalChannels; ++i) {
-                    float color = data[i];
-                    if constexpr (std::integral<C_t>) {
-                        color *= invMax;
-                    }
-                    if constexpr (flags & Apply_Matrix) {
-                        color = std::clamp(matrix.map(QVector3D(color, color, color))[0], 0.0f, 1.0f);
-                    }
-                    if constexpr (flags & Apply_Gamma) {
-                        color = std::pow(data[i], gamma);
-                    }
-                    if constexpr (std::integral<C_t>) {
-                        color = std::round(color * max);
-                    }
-                    data[i] = color;
-                }
-            }
+            execMatrix(isAffine, ChannelInfo<C_t, 1>{}, data);
         } else if (channelCount == 4) {
-            const size_t alphaOffset = pixelFormat.alphaPosition() == QPixelFormat::AtBeginning ? 1 : 0;
-            if constexpr (LUTChannelType<C_t>) {
-                const auto lut = makeLookupTable<flags, C_t>(matrix, gamma);
-                for (size_t i = alphaOffset; i < totalChannels; i += channelCount) {
-                    data[i] = lut[data[i]];
-                    data[i + 1] = lut[data[i + 1]];
-                    data[i + 2] = lut[data[i + 2]];
-                }
+            if (alphaAtBeginning) {
+                execMatrix(isAffine, ChannelInfo<C_t, 4, 0>{}, data);
             } else {
-                static constexpr C_t max = std::numeric_limits<C_t>::max();
-                static constexpr float invMax = 1.0f / max;
-                for (size_t i = alphaOffset; i < totalChannels; i += channelCount) {
-                    auto rgb = QVector3D(data[i], data[i + 1], data[i + 2]);
-                    if constexpr (std::integral<C_t>) {
-                        rgb *= invMax;
-                    }
-                    if constexpr (flags & Apply_Matrix) {
-                        rgb = matrix.map(rgb);
-                        rgb[0] = std::clamp(rgb[0], 0.0f, 1.0f);
-                        rgb[1] = std::clamp(rgb[1], 0.0f, 1.0f);
-                        rgb[2] = std::clamp(rgb[2], 0.0f, 1.0f);
-                    }
-                    if constexpr (flags & Apply_Gamma) {
-                        rgb[0] = std::pow(rgb[0], gamma);
-                        rgb[1] = std::pow(rgb[1], gamma);
-                        rgb[2] = std::pow(rgb[2], gamma);
-                    }
-                    if constexpr (std::integral<C_t>) {
-                        rgb *= max;
-                        rgb[0] = std::round(rgb[0]);
-                        rgb[1] = std::round(rgb[1]);
-                        rgb[2] = std::round(rgb[2]);
-                    }
-                    data[i] = rgb[0];
-                    data[i + 1] = rgb[1];
-                    data[i + 2] = rgb[2];
-                }
+                execMatrix(isAffine, ChannelInfo<C_t, 4, 3>{}, data);
             }
         }
     };
-    auto execApply = [&]<ChannelType C_t>(C_t *data) {
-        const bool applyMatrix = !matrix.isIdentity();
-        const bool applyGamma = !qFuzzyCompare(gamma, 1.0f);
-        const bool applyColorSpace = !colorTransform.isIdentity();
-        if (applyMatrix && applyGamma && applyColorSpace) {
-            return execAdjustment.template operator()<Apply_All>(data);
-        } else if (applyMatrix && applyGamma) {
-            return execAdjustment.template operator()<Apply_Matrix_Gamma>(data);
-        } else if (applyMatrix && applyColorSpace) {
-            return execAdjustment.template operator()<Apply_Matrix_ColorSpace>(data);
-        } else if (applyGamma && applyColorSpace) {
-            return execAdjustment.template operator()<Apply_Gamma_ColorSpace>(data);
-        } else if (applyMatrix) {
-            return execAdjustment.template operator()<Apply_Matrix>(data);
-        } else if (applyGamma) {
-            return execAdjustment.template operator()<Apply_Gamma>(data);
+    auto execChannelType = [&]<bool IsAffine>(std::bool_constant<IsAffine> isAffine) {
+        if (!colorTable.empty()) {
+            execChannelInfo(isAffine, reinterpret_cast<uint8_t *>(colorTable.data()));
+            image.setColorTable(colorTable);
+        } else if (bitsPerChannel == uint8Bits) {
+            execChannelInfo(isAffine, reinterpret_cast<uint8_t *>(image.bits()));
+        } else if (bitsPerChannel == uint16Bits) {
+            execChannelInfo(isAffine, reinterpret_cast<uint16_t *>(image.bits()));
+        } else if (bitsPerChannel == float32Bits) {
+            execChannelInfo(isAffine, reinterpret_cast<float *>(image.bits()));
         }
     };
-    if (!colorTable.empty()) {
-        execApply(reinterpret_cast<uint8_t *>(colorTable.data()));
-    } else if (bitsPerChannel == uint8Bits) {
-        execApply(reinterpret_cast<uint8_t *>(image.bits()));
-    } else if (bitsPerChannel == uint16Bits) {
-        execApply(reinterpret_cast<uint16_t *>(image.bits()));
-    } else if (bitsPerChannel == float32Bits) {
-        execApply(reinterpret_cast<float *>(image.bits()));
+    QColorSpace linearColorSpace;
+    if (!matrix.isIdentity()) {
+        linearColorSpace = originalColorSpace.withTransferFunction(QColorSpace::TransferFunction::Linear);
+        // applyColorTransform handles image data and color tables
+        image.applyColorTransform(colorSpaceTransform({originalColorSpace, linearColorSpace}));
+        if (matrix.isAffine()) {
+            execChannelType(std::bool_constant<true>{});
+        } else {
+            execChannelType(std::bool_constant<false>{});
+        }
+    }
+    if (colorSpace.isValid() && originalColorSpace != colorSpace) {
+        const auto &currentColorSpace = linearColorSpace.isValid() ? linearColorSpace : originalColorSpace;
+        image.applyColorTransform(colorSpaceTransform({currentColorSpace, colorSpace}));
+        image.setColorSpace(colorSpace);
+    } else if (linearColorSpace.isValid() && originalColorSpace != linearColorSpace) {
+        image.applyColorTransform(colorSpaceTransform({linearColorSpace, originalColorSpace}));
+        image.setColorSpace(originalColorSpace);
     }
 };
 
-void adjust(QImage &image, const QMatrix4x4 &matrix, float gamma)
+void adjust(QImage &image, const QMatrix4x4 &matrix, const QColorSpace colorSpace)
 {
-    if (image.format() == QImage::Format_Invalid || (matrix.isIdentity() && qFuzzyCompare(gamma, 1.0f))) {
+    const bool applyMatrix = !matrix.isIdentity();
+    const bool applyColorSpace = !image.isNull() && colorSpace.isValid() && image.colorSpace() != colorSpace;
+    if (!applyMatrix && !applyColorSpace) {
         return;
     }
-    const auto format = image.format();
+    const auto originalFormat = image.format();
     const auto pf = image.pixelFormat();
     const auto colorModel = pf.colorModel();
-    const bool hasAlpha = image.hasAlphaChannel();
-    const bool premultiplied = pf.premultiplied() == QPixelFormat::Premultiplied;
-    const size_t channelCount = pf.channelCount();
     // Support for formats that use color tables.
-    // These do not have premultiplied alpha.
     if (colorModel == QPixelFormat::Indexed) {
-        QList<QRgb> colors = image.colorTable();
-        exec(image, matrix, gamma, colors);
-        image.setColorTable(colors);
+        exec(image, matrix, colorSpace);
         return;
     }
-    const bool alphaAtBeginning = pf.alphaPosition() == QPixelFormat::AtBeginning;
-    const bool hasFloats = pf.typeInterpretation() == QPixelFormat::FloatingPoint;
-    const size_t bitsPerPixel = pf.bitsPerPixel();
-    const size_t bitsPerChannel = bitsPerPixel / channelCount;
-    // redSize/greenSize/blueSize are reused fields for non-RGB ColorModels.
-    const size_t maxChannelBits = std::max({pf.redSize(), pf.greenSize(), pf.blueSize(), pf.blackSize(), pf.alphaSize()});
-    // We don't want to deal with formats that have uneven channel sizes,
-    // or that don't have an RGB, Alpha or Grayscale color model,
-    // or that have more than 1 channel with premultiplied alpha,
-    // or that don't have space for 1 or 4 channels,
-    // or that don't have a power of 2 pixel size,
-    // or that have more than 32 bits per channel,
-    // or that have less than 8 bits per channel
-    bool formatChanged = false;
-    if (maxChannelBits != bitsPerChannel //
-        || (colorModel != QPixelFormat::RGB //
-            && colorModel != QPixelFormat::Alpha //
-            && colorModel != QPixelFormat::Grayscale) //
-        || (channelCount > 1 && premultiplied && hasAlpha) //
-        || (channelCount != 1 && channelCount != 4) //
-        || !std::has_single_bit(bitsPerPixel) //
-        || maxChannelBits > float32Bits //
-        || maxChannelBits < uint8Bits) {
+    // Has an image data format that is easy to use.
+    const bool hasEasyFormat = [&] {
+        // If we're not using the matrix, we don't need to worry.
+        if (!applyMatrix) {
+            return true;
+        }
+        // Efficient formats for use with QImage::applyColorTransform
+        switch (originalFormat) {
+        case QImage::Format_Grayscale8:
+        case QImage::Format_Grayscale16:
+        case QImage::Format_RGB32:
+        case QImage::Format_ARGB32:
+        case QImage::Format_RGBX64:
+        case QImage::Format_RGBA64:
+        case QImage::Format_RGBX32FPx4:
+        case QImage::Format_RGBA32FPx4:
+            return true;
+        // QImage::applyColorTransform can't use these directly.
+        // It automatically converts to another format, then converts back.
+        // We do the conversion ourself first so that we don't go back and forth
+        // when applying linear colorspace followed by the final colorspace.
+        case QImage::Format_RGBX8888:
+        case QImage::Format_RGBA8888:
+        case QImage::Format_Alpha8:
+            return !applyColorSpace;
+        // I'm not sure how CMYK should be handled and you can't save that
+        // format anyway, so don't use it.
+        // Premultiplied alpha complicates the matrix math, so don't use it.
+        default:
+            return false;
+            break;
+        }
+    }();
+    if (!hasEasyFormat) {
+        const size_t channelCount = pf.channelCount();
+        // redSize/greenSize/blueSize are reused fields for non-RGB ColorModels.
+        const size_t maxChannelBits = std::max({pf.redSize(), pf.greenSize(), pf.blueSize(), pf.blackSize(), pf.alphaSize()});
+        const bool hasAlpha = image.hasAlphaChannel();
+        const bool hasFloats = pf.typeInterpretation() == QPixelFormat::FloatingPoint;
         if (hasFloats || maxChannelBits > uint16Bits) {
-            if (maxChannelBits == sizeof(qfloat16)) {
-                image.convertTo(QImage::Format_RGBA16FPx4);
-            } else {
-                image.convertTo(QImage::Format_RGBA32FPx4);
-            }
+            image.convertTo(hasAlpha ? QImage::Format_RGBA32FPx4 : QImage::Format_RGBX32FPx4);
         } else if (maxChannelBits > uint8Bits) {
             if (channelCount == 1) {
                 image.convertTo(QImage::Format_Grayscale16);
             } else {
-                image.convertTo(QImage::Format_RGBA64);
+                image.convertTo(hasAlpha ? QImage::Format_RGBA64 : QImage::Format_RGBX64);
             }
         } else {
             if (channelCount == 1) {
                 image.convertTo(QImage::Format_Grayscale8);
             } else {
-                image.convertTo(alphaAtBeginning ? QImage::Format_ARGB32 : QImage::Format_RGBA8888);
+                image.convertTo(hasAlpha ? QImage::Format_ARGB32 : QImage::Format_RGB32);
             }
         }
-        formatChanged = true;
     }
-    exec(image, matrix, gamma);
+    exec(image, matrix, colorSpace);
     // back to the original format
-    if (formatChanged) {
-        image.convertTo(format);
+    if (image.format() != originalFormat) {
+        image.convertTo(originalFormat);
     }
 }
 

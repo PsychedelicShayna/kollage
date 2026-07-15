@@ -21,12 +21,21 @@ using namespace Qt::StringLiterals;
 
 QImage defaultImage(const QSize &size, qreal dpr)
 {
-    // RGBA is better for use with stackblur
+    // RGBA is better for frequent updates to large regions of the scene graph
+    // than ARGB since there's no need to rearrange (swizzle) the channels.
+    // ARGB is better for frequent updates to large regions with QPainter.
+    // Our QPainter logic usually updates small regions frequently and large
+    // regions infrequently.
     QImage image(size, QImage::Format_RGBA8888_Premultiplied);
-    if (!image.isNull()) {
-        image.setDevicePixelRatio(dpr);
-        image.fill(Qt::transparent);
-    }
+    // All of the following QImage methods will no-op if the QImage is null
+    // (e.g., invalid size, failed to allocate).
+    // ---
+    // By default, QImage has an invalid QColorSpace that is assumed sRGB by
+    // QPainter and other Qt/KDE APIs.
+    // Explicitly use sRGB so that we can track the colorspace.
+    image.setColorSpace(QColorSpace::SRgb);
+    image.setDevicePixelRatio(dpr);
+    image.fill(Qt::transparent);
     return image;
 }
 
@@ -124,24 +133,9 @@ void AnnotationDocumentPrivate::setCanvas(const QRectF &rect, qreal dpr, const s
         Q_EMIT q->transformChanged();
     }
     // Reset image cache
-    baseImageCache = [this]() -> QImage {
-        if (baseImage.isNull()) {
-            return {};
-        }
-        auto imageRect = deviceIndependentRect(baseImage);
-        const auto untransformedCanvasRect = invertedTransform.mapRect(canvasRect);
-        auto image = baseImage;
-        if (!untransformedCanvasRect.contains(imageRect)) {
-            imageRect = Utils::rectScaled(untransformedCanvasRect.intersected(imageRect), imageDpr);
-            image = image.copy(imageRect.toRect());
-        }
-        if (transform.isIdentity()) {
-            return image;
-        }
-        return image.transformed(transform.toTransform(), Qt::SmoothTransformation);
-    }();
+    baseImageCache = {};
+    baseImageCache = q->canvasBaseImage();
     annotationsImage = defaultImage(imageSize, imageDpr);
-    annotationsImage = q->annotationsImage();
     // Unconditionally repaint the whole canvas area
     setRepaintRegion();
 }
@@ -163,8 +157,21 @@ QImage AnnotationDocument::baseImage() const
 
 QImage AnnotationDocument::canvasBaseImage() const
 {
-    if (d->baseImage.isNull() || d->baseImageCache.isNull()) {
+    if (d->baseImage.isNull()) {
         return d->baseImage;
+    }
+    if (d->baseImageCache.isNull()) {
+        auto imageRect = deviceIndependentRect(d->baseImage);
+        const auto untransformedCanvasRect = d->invertedTransform.mapRect(d->canvasRect);
+        auto image = d->baseImage;
+        if (!untransformedCanvasRect.contains(imageRect)) {
+            imageRect = Utils::rectScaled(untransformedCanvasRect.intersected(imageRect), d->imageDpr);
+            image = image.copy(imageRect.toRect());
+        }
+        if (d->transform.isIdentity()) {
+            d->baseImageCache = image;
+        }
+        d->baseImageCache = image.transformed(d->transform.toTransform(), Qt::SmoothTransformation);
     }
     return d->baseImageCache;
 }
@@ -175,7 +182,31 @@ void AnnotationDocument::setBaseImage(const QImage &image)
         return;
     }
     d->baseImage = image;
+    d->originalColorSpace = [&]() -> QColorSpace {
+        auto cs = d->baseImage.colorSpace();
+        if (!cs.isValid()) {
+            return QColorSpace::SRgb;
+        }
+        return cs;
+    }();
+    d->baseImage.setColorSpace(d->originalColorSpace);
     d->setCanvas(deviceIndependentRect(d->baseImage), d->baseImage.devicePixelRatio(), QTransform{});
+    // TESTING applyColorAdjustment TODO remove
+    float contrastM1P1 = -0.5f; // -1 to 1 for slider
+    float brightnessM1P1 = -0.5f; //  -1 to 1 for slider
+    float s = contrastM1P1 + 1.0f;
+    float t = 0.5f * (1.0f - s) + brightnessM1P1;
+    // clang-format off
+    // constructor is column-major
+    QMatrix4x4 matrix{s,0,0,0,
+                      0,s,0,0,
+                      0,0,s,0,
+                      t,t,t,1};
+    // clang-format on
+    // Raw gamma. It's applied as a power of a linear channel value.
+    float gamma = d->originalColorSpace.gamma();
+    auto colorSpace = d->originalColorSpace.withTransferFunction(QColorSpace::TransferFunction::Gamma, gamma);
+    applyColorAdjustment(matrix, colorSpace);
 }
 
 void AnnotationDocument::setBaseImage(const QString &path)
@@ -274,29 +305,64 @@ void AnnotationDocument::applyTransform(const QMatrix4x4 &matrix)
     d->setTransform(transform);
 }
 
-void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &colorMatrix, float gamma)
+QColorSpace AnnotationDocument::colorSpace() const
 {
-    // if (colorMatrix.isIdentity()) {
-    //     return;
-    // }
-    // auto combinedMatrix = (d->colorMatrix + matrix) / 2.0f;
-    // auto newItem = std::make_shared<HistoryItem>();
-    // // NOTE: the order of arguments for operator* is important.
-    // // With a different order, the wrong components will be applied.
-    // auto &transform = std::get<Traits::Meta::Transform::Opt>(newItem->traits()).emplace(d->transform * combinedMatrix);
-    // const auto &undoList = d->history.undoList();
-    // for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
-    //     const auto &item = *it;
-    //     if (!item) {
-    //         continue;
-    //     }
-    //     if (std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value()) {
-    //         HistoryItem::setItemRelations(item, newItem);
-    //         break;
-    //     }
-    // }
-    // d->addItem(newItem);
-    // d->setColorMatrix(combinedMatrix);
+    return d->baseImage.colorSpace();
+}
+
+QMatrix4x4 AnnotationDocument::colorTransform() const
+{
+    return d->colorTransform;
+}
+
+void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace)
+{
+    const bool changeColorTransform = !matrix.isIdentity();
+    const bool changeColorSpace = colorSpace.isValid() && baseImage.colorSpace() != colorSpace;
+    if (!changeColorTransform && !changeColorSpace) {
+        return;
+    }
+    // NOTE: the order of arguments for operator* is important.
+    // With a different order, the wrong scale/shear would be applied to translations.
+    colorTransform = colorTransform * matrix;
+    ColorAdjustment::adjust(baseImage, matrix, colorSpace);
+    baseImageCache = {};
+    baseImageCache = q->canvasBaseImage();
+    if (changeColorTransform) {
+        Q_EMIT q->colorTransformChanged();
+    }
+    if (changeColorSpace) {
+        Q_EMIT q->colorSpaceChanged();
+    }
+    setRepaintRegion(AnnotationDocument::RepaintType::BaseImage);
+}
+
+void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace)
+{
+    const bool changeColorTransform = !matrix.isIdentity();
+    const bool changeColorSpace = colorSpace.isValid() && d->baseImage.colorSpace() != colorSpace;
+    if (!changeColorTransform && !changeColorSpace) {
+        return;
+    }
+    // NOTE: the order of arguments for operator* is important.
+    // With a different order, the wrong components will be applied.
+    // auto combined = d->transform * matrix(d->colorTransform + matrix) / 2.0f;
+    auto newItem = std::make_shared<HistoryItem>();
+    auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(newItem->traits()).emplace(matrix, colorSpace);
+    colorAdjustment.matrix.optimize();
+    const auto &undoList = d->history.undoList();
+    for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
+        const auto &item = *it;
+        if (!item) {
+            continue;
+        }
+        if (std::get<Traits::Meta::ColorAdjustment::Opt>(item->traits()).has_value()) {
+            HistoryItem::setItemRelations(item, newItem);
+            break;
+        }
+    }
+    d->addItem(newItem);
+    d->setColorAdjustment(colorAdjustment.matrix, colorAdjustment.colorSpace);
 }
 
 void AnnotationDocument::clearAnnotations()
@@ -605,6 +671,17 @@ void AnnotationDocument::undo()
             d->setCanvas(deviceIndependentRect(d->baseImage), d->imageDpr);
         }
     }
+    if (auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(currentItem->traits())) {
+        auto parent = currentItem->parent().lock();
+        auto &prevColorSpace = [&] -> const QColorSpace & {
+            auto parentCA = std::get<Traits::Meta::ColorAdjustment::Opt>(currentItem->traits());
+            if (parentCA) {
+                return parentCA->colorSpace;
+            }
+            return d->originalColorSpace;
+        }();
+        d->setColorAdjustment(colorAdjustment->matrix.inverted(), prevColorSpace);
+    }
     if (currentItem == d->selectedItemWrapper->d->selectedItem.lock()) {
         if (prevItem && currentItem->hasParent() && (prevItem == currentItem->parent())) {
             d->selectedItemWrapper->d->setSelectedItem(prevItem);
@@ -645,6 +722,9 @@ void AnnotationDocument::redo()
     }
     if (std::get<Traits::Meta::Crop::Opt>(nextItem->traits()).has_value()) {
         d->setCanvas(Traits::geometryPathBounds(nextItem->traits()), d->imageDpr);
+    }
+    if (auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(nextItem->traits())) {
+        d->setColorAdjustment(colorAdjustment->matrix, colorAdjustment->colorSpace);
     }
     if (currentItem && currentItem == d->selectedItemWrapper->d->selectedItem) {
         if (nextItem == currentItem->child()) {

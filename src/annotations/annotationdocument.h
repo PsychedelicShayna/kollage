@@ -9,6 +9,7 @@
 #include "annotationtool.h"
 
 #include <QColor>
+#include <QColorSpace>
 #include <QFont>
 #include <QImage>
 #include <QMatrix4x4>
@@ -83,6 +84,18 @@ class KQUICKIMAGEEDITOR_EXPORT AnnotationDocument : public QObject
      * \qmlproperty matrix4x4 AnnotationDocument::inputTransform
      */
     Q_PROPERTY(QMatrix4x4 inputTransform READ inputTransform NOTIFY transformChanged)
+    /*!
+     * \qmlproperty QColorSpace AnnotationDocument::colorSpace
+     *
+     * The color space of the base image.
+     */
+    Q_PROPERTY(QColorSpace colorSpace READ colorSpace NOTIFY colorSpaceChanged)
+    /*!
+     * \qmlproperty matrix4x4 AnnotationDocument::colorTransform
+     * The current transformation applied to the image's color channels.
+     * The row order is RGBA. An affine QMatrix4x4 does not transform alpha.
+     */
+    Q_PROPERTY(QMatrix4x4 colorTransform READ colorTransform NOTIFY colorTransformChanged)
 
     /*!
      * \qmlproperty bool AnnotationDocument::modified
@@ -190,12 +203,16 @@ public:
      */
     Q_INVOKABLE void applyTransform(const QMatrix4x4 &matrix);
 
+    QColorSpace colorSpace() const;
+
+    QMatrix4x4 colorTransform() const;
+
     /*!
      * \qmlmethod void AnnotationDocument::applyColorAdjustment(matrix4x4 colorMatrix, real gamma)
      * Apply a color adjustment and combine it with any existing color adjustments.
      * Gamma is not linear, so it can't go in the matrix.
      */
-    Q_INVOKABLE void applyColorAdjustment(const QMatrix4x4 &colorMatrix, float gamma = 1.0f);
+    Q_INVOKABLE void applyColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace = {});
 
     /*!
      * \qmlmethod void AnnotationDocument::clearAnnotations()
@@ -260,6 +277,8 @@ Q_SIGNALS:
     void imageSizeChanged();
     void imageDprChanged();
     void transformChanged();
+    void colorSpaceChanged();
+    void colorTransformChanged();
     void modifiedChanged();
     void repaintNeeded(AnnotationDocument::RepaintTypes types);
 

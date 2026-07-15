@@ -72,7 +72,7 @@ bool Traits::Meta::Transform::isValid() const
 }
 bool Traits::Meta::ColorAdjustment::isValid() const
 {
-    return true;//matrix || gamma || rCurve || gCurve || bCurve;
+    return !matrix.isIdentity() || colorSpace.isValid();
 }
 
 // Stroke
@@ -768,7 +768,8 @@ QDebug operator<<(QDebug debug, const Traits::Meta::ColorAdjustment &trait)
     debug.nospace();
     debug << "ColorAdjustment" << '(';
     debug << (const void *)&trait;
-    
+    debug << ", " << trait.matrix;
+    debug << ", " << trait.colorSpace;
     debug << ')';
     return debug;
 }

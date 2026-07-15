@@ -339,8 +339,12 @@ struct Transform {
 };
 struct ColorAdjustment {
     COMMON_TRAIT_DEFS(ColorAdjustment)
+    // Matrix for linear RGB color transformations.
+    // The row order is red, green, blue, projection.
+    QMatrix4x4 matrix;
+    // The colorspace to switch to. Supports changing gamma.
     QColorSpace colorSpace;
-    QColorTransform transform;
+
 };
 }
 
