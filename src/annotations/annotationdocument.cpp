@@ -19,6 +19,15 @@
 
 using namespace Qt::StringLiterals;
 
+QColorSpace imageColorSpace(const QImage &image)
+{
+    auto cs = image.colorSpace();
+    if (cs.isValid()) {
+        return cs;
+    }
+    return QColorSpace::SRgb;
+}
+
 QImage defaultImage(const QSize &size, qreal dpr)
 {
     // RGBA is better for frequent updates to large regions of the scene graph
@@ -134,7 +143,6 @@ void AnnotationDocumentPrivate::setCanvas(const QRectF &rect, qreal dpr, const s
     }
     // Reset image cache
     baseImageCache = {};
-    baseImageCache = q->canvasBaseImage();
     annotationsImage = defaultImage(imageSize, imageDpr);
     // Unconditionally repaint the whole canvas area
     setRepaintRegion();
@@ -172,6 +180,7 @@ QImage AnnotationDocument::canvasBaseImage() const
             d->baseImageCache = image;
         }
         d->baseImageCache = image.transformed(d->transform.toTransform(), Qt::SmoothTransformation);
+        ColorAdjustment::adjust(d->baseImageCache, d->colorTransform, d->colorSpace);
     }
     return d->baseImageCache;
 }
@@ -182,31 +191,32 @@ void AnnotationDocument::setBaseImage(const QImage &image)
         return;
     }
     d->baseImage = image;
-    d->originalColorSpace = [&]() -> QColorSpace {
-        auto cs = d->baseImage.colorSpace();
-        if (!cs.isValid()) {
-            return QColorSpace::SRgb;
-        }
-        return cs;
-    }();
-    d->baseImage.setColorSpace(d->originalColorSpace);
-    d->setCanvas(deviceIndependentRect(d->baseImage), d->baseImage.devicePixelRatio(), QTransform{});
+    auto cs = imageColorSpace(image);
+    bool colorSpaceChange = cs != d->colorSpace;
+    d->colorSpace = cs;
+    d->setCanvas(deviceIndependentRect(image), image.devicePixelRatio(), QTransform{});
+    if (colorSpaceChange) {
+        Q_EMIT colorSpaceChanged();
+    }
     // TESTING applyColorAdjustment TODO remove
-    float contrastM1P1 = -0.5f; // -1 to 1 for slider
-    float brightnessM1P1 = -0.5f; //  -1 to 1 for slider
-    float s = contrastM1P1 + 1.0f;
-    float t = 0.5f * (1.0f - s) + brightnessM1P1;
-    // clang-format off
-    // constructor is column-major
-    //                r,g,b,projection
-    QMatrix4x4 matrix{s,0,0,0,
-                      0,s,0,0,
-                      0,0,s,0,
-                      t,t,t,1};
-    // clang-format on
-    // Raw gamma. It's applied as a power of a linear channel value.
-    float gamma = d->originalColorSpace.gamma();
-    auto colorSpace = d->originalColorSpace.withTransferFunction(QColorSpace::TransferFunction::Gamma, gamma);
+    if (image.isNull()) {
+        return;
+    }
+    float contrast = 0.0f; // -1 to 1
+    float brightness = -0.f; //  -1 to 1
+    QMatrix4x4 matrix{};
+    if (!qFuzzyIsNull(contrast)) {
+        float s = 0.5f * (contrast + 1.0f) + 0.5f;
+        matrix.scale(s, s, s);
+    }
+    if (!qFuzzyIsNull(brightness)) {
+        float t = brightness; // + 0.5f * (1.0f - contrast);
+        matrix.translate(t, t, t);
+    }
+    // attenuate color channels
+    matrix.setRow(3, {-0.5f, -0.5f, -0.5f, 1.5f});
+    float gamma = d->colorSpace.gamma(); // plain gamma
+    auto colorSpace = d->colorSpace.withTransferFunction(QColorSpace::TransferFunction::Gamma, gamma);
     applyColorAdjustment(matrix, colorSpace);
 }
 
@@ -308,7 +318,7 @@ void AnnotationDocument::applyTransform(const QMatrix4x4 &matrix)
 
 QColorSpace AnnotationDocument::colorSpace() const
 {
-    return d->baseImage.colorSpace();
+    return d->colorSpace;
 }
 
 QMatrix4x4 AnnotationDocument::colorTransform() const
@@ -316,19 +326,18 @@ QMatrix4x4 AnnotationDocument::colorTransform() const
     return d->colorTransform;
 }
 
-void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace)
+void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &newColorSpace)
 {
     const bool changeColorTransform = !matrix.isIdentity();
-    const bool changeColorSpace = colorSpace.isValid() && baseImage.colorSpace() != colorSpace;
+    const bool changeColorSpace = colorSpace.isValid() && colorSpace != newColorSpace;
     if (!changeColorTransform && !changeColorSpace) {
         return;
     }
     // NOTE: the order of arguments for operator* is important.
     // With a different order, the wrong scale/shear would be applied to translations.
     colorTransform = colorTransform * matrix;
-    ColorAdjustment::adjust(baseImage, matrix, colorSpace);
+    colorSpace = newColorSpace;
     baseImageCache = {};
-    baseImageCache = q->canvasBaseImage();
     if (changeColorTransform) {
         Q_EMIT q->colorTransformChanged();
     }
@@ -674,12 +683,11 @@ void AnnotationDocument::undo()
     }
     if (auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(currentItem->traits())) {
         auto parent = currentItem->parent().lock();
-        auto &prevColorSpace = [&] -> const QColorSpace & {
-            auto parentCA = std::get<Traits::Meta::ColorAdjustment::Opt>(currentItem->traits());
-            if (parentCA) {
-                return parentCA->colorSpace;
+        auto prevColorSpace = [&] {
+            if (auto ca = std::get<Traits::Meta::ColorAdjustment::Opt>(currentItem->traits())) {
+                return ca->colorSpace;
             }
-            return d->originalColorSpace;
+            return imageColorSpace(d->baseImage);
         }();
         d->setColorAdjustment(colorAdjustment->matrix.inverted(), prevColorSpace);
     }
@@ -1076,25 +1084,25 @@ void SelectedItemWrapperPrivate::setSelectedItem(const HistoryItem::const_shared
         auto &temp = document->d->tempItem;
         temp = std::make_shared<HistoryItem>(*historyItem);
         options.setFlag(AnnotationTool::StrokeOption, //
-                          std::get<Traits::Stroke::Opt>(temp->traits()).has_value());
+                        std::get<Traits::Stroke::Opt>(temp->traits()).has_value());
 
         auto &fill = std::get<Traits::Fill::Opt>(temp->traits());
         options.setFlag(AnnotationTool::FillOption, //
-                          fill.has_value() && fill->index() == Traits::Fill::Brush);
+                        fill.has_value() && fill->index() == Traits::Fill::Brush);
         options.setFlag(AnnotationTool::StrengthOption, //
-                          fill.has_value()
-                              && (fill->index() == Traits::Fill::Blur //
-                                  || fill->index() == Traits::Fill::Pixelate));
+                        fill.has_value()
+                            && (fill->index() == Traits::Fill::Blur //
+                                || fill->index() == Traits::Fill::Pixelate));
 
         auto &text = std::get<Traits::Text::Opt>(temp->traits());
         options.setFlag(AnnotationTool::FontOption, text.has_value());
         options.setFlag(AnnotationTool::TextOption, //
-                          text && text->index() == Traits::Text::String);
+                        text && text->index() == Traits::Text::String);
         options.setFlag(AnnotationTool::NumberOption, //
-                          text && text->index() == Traits::Text::Number);
+                        text && text->index() == Traits::Text::Number);
 
         options.setFlag(AnnotationTool::ShadowOption, //
-                          std::get<Traits::Shadow::Opt>(temp->traits()).has_value());
+                        std::get<Traits::Shadow::Opt>(temp->traits()).has_value());
         transform = {};
     } else {
         reset();

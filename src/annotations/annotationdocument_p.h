@@ -59,8 +59,8 @@ public:
     // transform for the image's color channels.
     // The row order is red, green, blue, projection.
     QMatrix4x4 colorTransform;
-    // The original color space before any adjustments were made.
-    QColorSpace originalColorSpace;
+    // The current colorspace.
+    QColorSpace colorSpace;
 
     // The base screenshot image
     QImage baseImage;
