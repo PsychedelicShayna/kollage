@@ -4,11 +4,8 @@
 #pragma once
 
 #include <QColorSpace>
-#include <QObject>
 #include <QImage>
 #include <QMatrix4x4>
-#include <qqmlregistration.h>
-
 
 namespace ColorAdjustment
 {
