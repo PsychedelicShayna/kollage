@@ -90,12 +90,6 @@ class KQUICKIMAGEEDITOR_EXPORT AnnotationDocument : public QObject
      * The color space of the base image.
      */
     Q_PROPERTY(QColorSpace colorSpace READ colorSpace NOTIFY colorSpaceChanged)
-    /*!
-     * \qmlproperty matrix4x4 AnnotationDocument::colorTransform
-     * The current transformation applied to the image's color channels.
-     * The row order is RGBA. An affine QMatrix4x4 does not transform alpha.
-     */
-    Q_PROPERTY(QMatrix4x4 colorTransform READ colorTransform NOTIFY colorTransformChanged)
 
     /*!
      * \qmlproperty bool AnnotationDocument::modified
@@ -205,14 +199,11 @@ public:
 
     QColorSpace colorSpace() const;
 
-    QMatrix4x4 colorTransform() const;
-
     /*!
-     * \qmlmethod void AnnotationDocument::applyColorAdjustment(matrix4x4 colorMatrix, real gamma)
-     * Apply a color adjustment and combine it with any existing color adjustments.
-     * Gamma is not linear, so it can't go in the matrix.
+     * \qmlmethod void AnnotationDocument::applyColorAdjustment(colorSpace)
+     * Apply a new colorspace to the image. This can also be used to adjust gamma.
      */
-    Q_INVOKABLE void applyColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace = {});
+    Q_INVOKABLE void applyColorAdjustment(const QColorSpace &colorSpace);
 
     /*!
      * \qmlmethod void AnnotationDocument::clearAnnotations()
@@ -278,7 +269,6 @@ Q_SIGNALS:
     void imageDprChanged();
     void transformChanged();
     void colorSpaceChanged();
-    void colorTransformChanged();
     void modifiedChanged();
     void repaintNeeded(AnnotationDocument::RepaintTypes types);
 

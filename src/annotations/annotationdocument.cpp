@@ -193,31 +193,11 @@ void AnnotationDocument::setBaseImage(const QImage &image)
     d->baseImage = image;
     auto cs = imageColorSpace(image);
     bool colorSpaceChange = cs != d->colorSpace;
-    d->colorSpace = cs;
     d->setCanvas(deviceIndependentRect(image), image.devicePixelRatio(), QTransform{});
     if (colorSpaceChange) {
+        d->colorSpace = cs;
         Q_EMIT colorSpaceChanged();
     }
-    // TESTING applyColorAdjustment TODO remove
-    if (image.isNull()) {
-        return;
-    }
-    float contrast = 0.0f; // -1 to 1
-    float brightness = -0.f; //  -1 to 1
-    QMatrix4x4 matrix{};
-    if (!qFuzzyIsNull(contrast)) {
-        float s = 0.5f * (contrast + 1.0f) + 0.5f;
-        matrix.scale(s, s, s);
-    }
-    if (!qFuzzyIsNull(brightness)) {
-        float t = brightness; // + 0.5f * (1.0f - contrast);
-        matrix.translate(t, t, t);
-    }
-    // attenuate color channels
-    matrix.setRow(3, {-0.5f, -0.5f, -0.5f, 1.5f});
-    float gamma = d->colorSpace.gamma(); // plain gamma
-    auto colorSpace = d->colorSpace.withTransferFunction(QColorSpace::TransferFunction::Gamma, gamma);
-    applyColorAdjustment(matrix, colorSpace);
 }
 
 void AnnotationDocument::setBaseImage(const QString &path)
@@ -321,11 +301,6 @@ QColorSpace AnnotationDocument::colorSpace() const
     return d->colorSpace;
 }
 
-QMatrix4x4 AnnotationDocument::colorTransform() const
-{
-    return d->colorTransform;
-}
-
 void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &newColorSpace)
 {
     const bool changeColorTransform = !matrix.isIdentity();
@@ -335,20 +310,25 @@ void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, con
     }
     // NOTE: the order of arguments for operator* is important.
     // With a different order, the wrong scale/shear would be applied to translations.
-    colorTransform = colorTransform * matrix;
-    colorSpace = newColorSpace;
-    baseImageCache = {};
     if (changeColorTransform) {
-        Q_EMIT q->colorTransformChanged();
+        colorTransform = colorTransform * matrix;
     }
     if (changeColorSpace) {
+        colorSpace = newColorSpace;
         Q_EMIT q->colorSpaceChanged();
     }
+    baseImageCache = {};
     setRepaintRegion(AnnotationDocument::RepaintType::BaseImage);
 }
 
-void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace)
+void AnnotationDocument::applyColorAdjustment(const QColorSpace &colorSpace)
 {
+    d->applyColorAdjustment({}, colorSpace);
+}
+
+void AnnotationDocumentPrivate::applyColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace)
+{
+    auto d = this; // TODO: remove once we move this function to the public header
     const bool changeColorTransform = !matrix.isIdentity();
     const bool changeColorSpace = colorSpace.isValid() && d->baseImage.colorSpace() != colorSpace;
     if (!changeColorTransform && !changeColorSpace) {
@@ -359,7 +339,9 @@ void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrix, const QC
     // auto combined = d->transform * matrix(d->colorTransform + matrix) / 2.0f;
     auto newItem = std::make_shared<HistoryItem>();
     auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(newItem->traits()).emplace(matrix, colorSpace);
-    colorAdjustment.matrix.optimize();
+    if (colorAdjustment.matrix.flags().testFlag(QMatrix4x4::General)) {
+        colorAdjustment.matrix.optimize();
+    }
     const auto &undoList = d->history.undoList();
     for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
         const auto &item = *it;
