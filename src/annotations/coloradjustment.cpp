@@ -48,19 +48,45 @@ struct ChannelInfo {
     // big endian ARGB: ARGB
     // little endian RGBA: ABGR
     // big endian RGBA: RGBA
-    static constexpr uint8_t a = (byteOrder == LittleEndian && alphaPosition == AtBeginning) //
-            || (byteOrder == BigEndian && alphaPosition == AtEnd)
-        ? 3
-        : 0;
-    static constexpr uint8_t r = byteOrder == LittleEndian //
-        ? (alphaPosition == AtBeginning ? 2 : 3) // BG[R]A : ABG[R]
-        : (alphaPosition == AtBeginning ? 1 : 0); // A[R]GB : [R]GBA
-    static constexpr uint8_t g = byteOrder == LittleEndian //
-        ? (alphaPosition == AtBeginning ? 1 : 2) // B[G]RA : AB[G]R
-        : (alphaPosition == AtBeginning ? 2 : 1); // AR[G]B : R[G]BA
-    static constexpr uint8_t b = byteOrder == LittleEndian //
-        ? (alphaPosition == AtBeginning ? 0 : 1) // [B]GRA : A[B]GR
-        : (alphaPosition == AtBeginning ? 3 : 2); // ARG[B] : RG[B]A
+
+    static constexpr uint8_t redIndex = byteOrder == LittleEndian
+        // A0 ? [ B,G(R)A ] : [ A,B,G(R)]
+        ? (alphaPosition == AtBeginning ? 2 : 3)
+        // A0 ? [ A(R)G,B ] : [(R)G,B,A ]
+        : (alphaPosition == AtBeginning ? 1 : 0);
+    static constexpr uint8_t greenIndex = byteOrder == LittleEndian
+        // A0 ? [ B(G)R,A ] : [ A,B(G)R ]
+        ? (alphaPosition == AtBeginning ? 1 : 2)
+        // A0 ? [ A,R(G)B ] : [ R(G)B,A ]
+        : (alphaPosition == AtBeginning ? 2 : 1);
+    static constexpr uint8_t blueIndex = byteOrder == LittleEndian
+        // A0 ? [(B)G,R,A ] : [ A(B)G,R ]
+        ? (alphaPosition == AtBeginning ? 0 : 1)
+        // A0 ? [ A,R,G(B)] : [ R,G(B)A ]
+        : (alphaPosition == AtBeginning ? 3 : 2);
+    static constexpr uint8_t alphaIndex = byteOrder == LittleEndian
+        // A0 ? [ B,G,R(A)] : [(A)B,G,R ]
+        ? (alphaPosition == AtBeginning ? 3 : 0)
+        // A0 ? [(A)R,G,B ] : [ R,G,B(A)]
+        : (alphaPosition == AtBeginning ? 0 : 3);
+    // The logic for green and alpha could be simplified, but leave it as-is
+    // because it's more readable this way and it's constexpr anyway.
+
+    struct RGBIndices {
+        size_t i = 0;
+        size_t r = i + redIndex;
+        size_t g = i + greenIndex;
+        size_t b = i + blueIndex;
+        constexpr RGBIndices &operator+=(size_t add)
+        {
+            i += add;
+            r += add;
+            g += add;
+            b += add;
+            return *this;
+        }
+    };
+    static constexpr RGBIndices rgbIndices{};
 };
 template<typename T>
 concept ChannelInfoType = std::same_as<T, ChannelInfo<typename T::Channel_t, T::channelCount, T::byteOrder, T::alphaPosition>>;
