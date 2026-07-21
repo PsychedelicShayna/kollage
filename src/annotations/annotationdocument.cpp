@@ -330,7 +330,7 @@ void AnnotationDocumentPrivate::applyColorAdjustment(const QMatrix4x4 &matrix, c
 {
     auto d = this; // TODO: remove once we move this function to the public header
     const bool changeColorTransform = !matrix.isIdentity();
-    const bool changeColorSpace = colorSpace.isValid() && d->baseImage.colorSpace() != colorSpace;
+    const bool changeColorSpace = colorSpace.isValid() && d->colorSpace != colorSpace;
     if (!changeColorTransform && !changeColorSpace) {
         return;
     }
