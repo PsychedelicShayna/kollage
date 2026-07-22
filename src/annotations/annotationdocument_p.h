@@ -100,12 +100,6 @@ public:
 
     void setColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace);
 
-    /* Apply a color adjustment and combine it with any existing color adjustments.
-     * Gamma is not linear, so it can't go in the matrix.
-     * TODO: This should be moved to the public header once we figure out a way to make the QMatrix4x4 behave right.
-     */
-    void applyColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace = {});
-
     HistoryItem::shared_ptr popCurrentItem();
 
     // The first item with a mouse path intersecting the specified rectangle.

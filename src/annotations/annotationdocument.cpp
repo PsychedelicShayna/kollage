@@ -322,14 +322,16 @@ void AnnotationDocumentPrivate::setColorAdjustment(const QMatrix4x4 &matrix, con
     setRepaintRegion(AnnotationDocument::RepaintType::BaseImage);
 }
 
-void AnnotationDocument::applyColorAdjustment(const QColorSpace &colorSpace)
+void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &mat, const QColorSpace &colorSpace)
 {
-    d->applyColorAdjustment({}, colorSpace);
-}
-
-void AnnotationDocumentPrivate::applyColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace)
-{
-    auto d = this; // TODO: remove once we move this function to the public header
+    const auto &matrix = [&] {
+        if (mat.flags() == QMatrix4x4::General) {
+            auto m = mat;
+            m.optimize();
+            return m;
+        }
+        return mat;
+    }();
     const bool changeColorTransform = !matrix.isIdentity();
     const bool changeColorSpace = colorSpace.isValid() && d->colorSpace != colorSpace;
     if (!changeColorTransform && !changeColorSpace) {
@@ -340,9 +342,6 @@ void AnnotationDocumentPrivate::applyColorAdjustment(const QMatrix4x4 &matrix, c
     // auto combined = d->transform * matrix(d->colorTransform + matrix) / 2.0f;
     auto newItem = std::make_shared<HistoryItem>();
     auto &colorAdjustment = std::get<Traits::Meta::ColorAdjustment::Opt>(newItem->traits()).emplace(matrix, colorSpace);
-    if (colorAdjustment.matrix.flags().testFlag(QMatrix4x4::General)) {
-        colorAdjustment.matrix.optimize();
-    }
     const auto &undoList = d->history.undoList();
     for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
         const auto &item = *it;

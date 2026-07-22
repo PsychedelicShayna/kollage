@@ -203,7 +203,12 @@ public:
      * \qmlmethod void AnnotationDocument::applyColorAdjustment(colorSpace)
      * Apply a new colorspace to the image. This can also be used to adjust gamma.
      */
-    Q_INVOKABLE void applyColorAdjustment(const QColorSpace &colorSpace);
+    /*!
+     * \qmlmethod void AnnotationDocument::applyColorAdjustment(matrix4x4 matrix, var colorSpace)
+     * Apply a color adjustment and combine it with any existing color adjustments.
+     * Gamma is not linear, so it can't go in the matrix.
+     */
+    Q_INVOKABLE void applyColorAdjustment(const QMatrix4x4 &matrix, const QColorSpace &colorSpace = {});
 
     /*!
      * \qmlmethod void AnnotationDocument::clearAnnotations()
