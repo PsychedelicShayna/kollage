@@ -180,6 +180,7 @@ QImage AnnotationDocument::canvasBaseImage() const
             d->baseImageCache = image;
         }
         d->baseImageCache = image.transformed(d->transform.toTransform(), Qt::SmoothTransformation);
+        d->baseImageCache.setColorSpace(d->baseImage.colorSpace());
         ColorAdjustment::adjust(d->baseImageCache, d->colorTransform, d->colorSpace);
     }
     return d->baseImageCache;
