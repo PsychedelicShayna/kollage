@@ -9,9 +9,9 @@ layout(location = 0) out vec4 fragColor;
 layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
-    float originalGamma;
+    float sourceGamma;
     float gammaChange;
-    mat4 rgbMatrix;
+    mat4 colorMatrix;
 };
 
 layout(binding = 1) uniform sampler2D source;
@@ -22,9 +22,9 @@ void main() {
     // We need a vec4 with alpha=1.0 to multiply with a mat4.
     vec4 adjustedColor = vec4(fragColor.rgb / max(fragColor.a, 0.00390625f), 1.0f);
     // Remove original gamma.
-    adjustedColor.rgb = pow(adjustedColor.rgb, vec3(originalGamma));
+    adjustedColor.rgb = pow(adjustedColor.rgb, vec3(sourceGamma));
     // Apply matrix.
-    adjustedColor = rgbMatrix * adjustedColor;
+    adjustedColor = colorMatrix * adjustedColor;
     // Clamp to ensure values stay within valid color bounds.
     adjustedColor.rgb = clamp(adjustedColor.rgb, 0.0f, 1.0f);
     // Apply new gamma.

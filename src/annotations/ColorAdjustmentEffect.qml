@@ -6,42 +6,59 @@ import org.kde.kquickimageeditor
 
 Item {
     id: root
+    /*!
+    \brief Graphical source for the effect
+    */
     required property var source
-    // QColorSpace or object with the same properties
-    required property var originalColorSpace
-    property var newColorSpace: undefined
-    property matrix4x4 rgbMatrix: undefined
+    /*!
+    \brief QQuickColorSpaceValueType or object with the same properties
+    */
+    required property var sourceColorSpace
+    /*!
+    \brief QQuickColorSpaceValueType or object with the same properties
+    */
+    property var targetColorSpace: undefined
+    /*!
+    \brief Matrix for color transformations.
+    The 3x3 area from \c{m11} to \c{m33} is for RGB scale and rotation/shear.
+    \c{m41}, \c{m42} and \c{m43} are for RGB translation.
+    \c{m14}, \c{m24} and \c{m34} are for RGB attenuation.
+    \c{m44} is a global divisor.
+    */
+    property matrix4x4 colorMatrix: Qt.matrix4x4()
 
     /*!
-    \qmlmethod var ColorAdjustmentEffect::newColorSpaceObject(var sourceColorSpace, var overrides)
+    \qmlmethod var ColorAdjustmentEffect::newColorSpace(...overrides)
 
     \brief Get a new JavaScript object with all the properties of a QQuickColorSpaceValueType.
 
-    May be necessary when using read-only properties to get a QColorSpace
-    that will be modified.
+    May be necessary when using read-only properties to get a QColorSpace that
+    will be modified.
 
-    QQuickColorSpaceValueType is an anonymous type for QColorSpace in QML.
-    Even though it's public Qt API, there isn't any documentation for it. You
-    can read the source code in \c{qtdeclarative/src/quick/util/qquickvaluetypes_p.h}
+    QQuickColorSpaceValueType is an anonymous type for QColorSpace in QML. Even
+    though it was added as public QML API in 2020, there isn't any documentation
+    for it. You can read \c{qtdeclarative/src/quick/util/qquickvaluetypes_p.h}
     and \c{qtdeclarative/src/quick/util/qquickvaluetypes.cpp} to learn about it.
+    There isn't a lot to learn because all it does is hold basic colorspace info.
 
-    \a{sourceColorSpace} Provides the properties and initial values.
-
-    \a{overrides} Can be used to override values from \c{sourceColorSpace}
-    by passing in an object with properties. For example, the snippet below
-    overrides the \c{transferFunction} and \c{gamma} properties:
+    \a{overrides} An optional parameter that can be used to override values from
+    \c{sourceColorSpace} by passing in objects with properties. For example,
+    the snippet below overrides the \c{transferFunction} and \c{gamma} properties:
     \qml
-    newColorSpace: {
+    targetColorSpace: {
         // The gamma property will be ignored if you don't set transferFunction to Gamma.
         let overrides = {"transferFunction": ColorSpace.TransferFunction.Gamma, "gamma": 1.8};
-        return newColorSpaceObject(originalColorSpace, overrides);
+        let cs = newColorSpace(overrides);
+        // The other properties will be ignored if namedColorSpace is set.
+        delete cs.namedColorSpace;
+        return cs;
     }
     \endqml
     */
-    function newColorSpaceObject(sourceColorSpace, overrides = undefined) {
-        let cs = Object.assign({}, sourceColorSpace, overrides);
+    function newColorSpace(...overrides) {
+        let cs = Object.assign({}, sourceColorSpace, ...overrides);
         // Fix up the QColorSpace::gamma float so 2.31 isn't stored as 2.3099...
-        cs.gamma = Utils.fixedFloat32(cs.gamma);
+        cs.gamma = Math.fround((cs.gamma + Number.EPSILON) * 100000000) / 100000000;
         // Delete namedColorSpace if it's unknown. Otherwise, the QColorSpace
         // constructor used by QQuickColorSpaceValueType::create will give an
         // invalid QColorSpace.
@@ -165,26 +182,28 @@ Item {
     }
 
     ShaderEffect {
+        id: effect
         readonly property alias source: root.source
-        readonly property alias rgbMatrix: root.rgbMatrix
-        readonly property real originalGamma: {
-            const g = root.originalColorSpace?.gamma ?? 2.31;
+        readonly property alias colorMatrix: root.colorMatrix
+        readonly property real sourceGamma: {
+            const g = root.sourceColorSpace?.gamma ?? 2.31;
             if (Number.isFinite(g) && !Utils.fuzzyIsNullFloat32(g)) {
                 return g;
             }
             // Fallback to sRGB gamma to avoid using 0 or a non-finite value
             return 2.31;
         }
-        readonly property real newGamma: {
-            const g = root.newColorSpace?.gamma ?? originalGamma;
+        readonly property real targetGamma: {
+            const g = root.targetColorSpace?.gamma ?? sourceGamma;
             if (Number.isFinite(g) && !Utils.fuzzyIsNullFloat32(g)) {
                 return g;
             }
             // Fallback to sRGB gamma to avoid using 0 or a non-finite value
             return 2.31;
         }
-        readonly property bool useMatrix: rgbMatrix !== undefined && rgbMatrix !== Qt.matrix4x4()
-        readonly property real gammaChange: useMatrix ? 1.0 / newGamma : 1.0 / (newGamma / originalGamma)
+        readonly property matrix4x4 identityMatrix: Qt.matrix4x4()
+        readonly property bool useMatrix: !colorMatrix.fuzzyEquals(identityMatrix)
+        readonly property real gammaChange: useMatrix ? 1.0 / targetGamma : 1.0 / (targetGamma / sourceGamma)
         readonly property bool useGamma: !Utils.fuzzyCompareFloat32(gammaChange, 1.0)
 
         vertexShader: {

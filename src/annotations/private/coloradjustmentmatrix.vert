@@ -10,9 +10,9 @@ layout(location = 0) out vec2 texCoord;
 layout(std140, binding = 0) uniform buf {
     mat4 qt_Matrix;
     float qt_Opacity;
-    float originalGamma;
+    float sourceGamma;
     float gammaChange;
-    mat4 rgbMatrix;
+    mat4 colorMatrix;
 };
 
 out gl_PerVertex { vec4 gl_Position; };
