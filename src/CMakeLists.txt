@@ -82,6 +82,7 @@ target_sources(KQuickImageEditor PRIVATE
 
 ecm_target_qml_sources(KQuickImageEditor SOURCES
     annotations/AnnotationSelectionTool.qml
+    annotations/ColorAdjustmentEffect.qml
     annotations/CropTool.qml
     annotations/HoverOutline.qml
     annotations/TextTool.qml
@@ -95,7 +96,6 @@ ecm_target_qml_sources(KQuickImageEditor SOURCES
 
 ecm_target_qml_sources(KQuickImageEditor PRIVATE PATH private SOURCES
     annotations/private/AnimatedLoader.qml
-    annotations/private/ColorAdjustmentEffect.qml
     annotations/private/DashedOutline.qml
     annotations/private/Handle.qml
     annotations/private/Outline.qml
@@ -115,19 +115,23 @@ target_link_libraries(KQuickImageEditor
     hwy::hwy
 )
 
-# qt6_add_shaders(KQuickImageEditor "shaders"
-#     BATCHABLE
-#     PRECOMPILE
-#     OPTIMIZED
-#     PREFIX
-#         "/qt/qml/org/kde/kquickimageeditor/private/"
-#     FILES
-#         annotations/private/coloradjustment.vert
-#         annotations/private/coloradjustment.frag
-#     OUTPUTS
-#         coloradjustment.vert.qsb
-#         coloradjustment.frag.qsb
-# )
+qt6_add_shaders(KQuickImageEditor "shaders"
+    BATCHABLE
+    PRECOMPILE
+    OPTIMIZED
+    PREFIX
+        "/qt/qml/org/kde/kquickimageeditor/private/"
+    FILES
+        annotations/private/coloradjustmentgamma.vert
+        annotations/private/coloradjustmentgamma.frag
+        annotations/private/coloradjustmentmatrix.vert
+        annotations/private/coloradjustmentmatrix.frag
+    OUTPUTS
+        coloradjustmentgamma.vert.qsb
+        coloradjustmentgamma.frag.qsb
+        coloradjustmentmatrix.vert.qsb
+        coloradjustmentmatrix.frag.qsb
+)
 
 target_include_directories(KQuickImageEditor PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/annotations>")
 target_include_directories(KQuickImageEditor INTERFACE "$<INSTALL_INTERFACE:${KQuickImageEditor_INSTALL_INCLUDEDIR}>")
