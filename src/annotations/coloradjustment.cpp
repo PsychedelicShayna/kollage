@@ -185,7 +185,7 @@ void exec(QImage &image, const QMatrix4x4 &mat, const QColorSpace &colorSpace)
         }
         return mat;
     }();
-    const auto originalColorSpace = [&image]() -> QColorSpace {
+    const auto sourceColorSpace = [&image]() -> QColorSpace {
         auto cs = image.colorSpace();
         if (!cs.isValid()) {
             return QColorSpace::SRgb;
@@ -193,7 +193,7 @@ void exec(QImage &image, const QMatrix4x4 &mat, const QColorSpace &colorSpace)
         return cs;
     }();
     if (matrix.isIdentity()) {
-        image.applyColorTransform(colorSpaceTransform(originalColorSpace, colorSpace));
+        image.applyColorTransform(colorSpaceTransform(sourceColorSpace, colorSpace));
         image.setColorSpace(colorSpace);
         return;
     }
@@ -341,23 +341,18 @@ void exec(QImage &image, const QMatrix4x4 &mat, const QColorSpace &colorSpace)
             execChannelInfo(isAffine, reinterpret_cast<float *>(image.bits()));
         }
     };
-    QColorSpace linearColorSpace = originalColorSpace.withTransferFunction(QColorSpace::TransferFunction::Linear);
+    const auto &targetColorSpace = colorSpace.isValid() ? colorSpace : sourceColorSpace;
+    auto linearColorSpace = targetColorSpace.withTransferFunction(QColorSpace::TransferFunction::Linear);
     // applyColorTransform handles image data and color tables
-    image.applyColorTransform(colorSpaceTransform(originalColorSpace, linearColorSpace));
+    image.applyColorTransform(colorSpaceTransform(sourceColorSpace, linearColorSpace));
     image.setColorSpace(linearColorSpace);
     if (matrix.isAffine()) {
         execChannelType(std::bool_constant<true>{});
     } else {
         execChannelType(std::bool_constant<false>{});
     }
-    if (colorSpace.isValid() && originalColorSpace != colorSpace) {
-        const auto &currentColorSpace = linearColorSpace.isValid() ? linearColorSpace : originalColorSpace;
-        image.applyColorTransform(colorSpaceTransform(currentColorSpace, colorSpace));
-        image.setColorSpace(colorSpace);
-    } else {
-        image.applyColorTransform(colorSpaceTransform(linearColorSpace, originalColorSpace));
-        image.setColorSpace(originalColorSpace);
-    }
+    image.applyColorTransform(colorSpaceTransform(linearColorSpace, targetColorSpace));
+    image.setColorSpace(targetColorSpace);
 };
 
 void adjust(QImage &image, const QMatrix4x4 &matrix, const QColorSpace colorSpace)
