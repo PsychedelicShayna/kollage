@@ -362,11 +362,4 @@ public:
     Q_INVOKABLE static constexpr bool fuzzyCompareFloat32(qreal v1, qreal v2) {
         return qFuzzyCompare(static_cast<float>(v1), static_cast<float>(v2));
     }
-
-    // For fixing up floats from C++ API in QML/JavaScript environments.
-    // QColorSpace::gamma sometimes gives bad values in QML/JavaScript
-    // (e.g., 2.3099... instead of 2.31 for the sRGB colorspace).
-    Q_INVOKABLE static constexpr qreal fixedFloat32(qreal v) {
-        return std::lround(v + std::numeric_limits<qreal>::epsilon() * 100'000'000.0) / 100'000'000.0;
-    }
 };
