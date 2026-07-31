@@ -26,6 +26,7 @@ private Q_SLOTS:
     void middleDragIsTransientSelect();
     void controlWheelCyclesOverlapStacks();
     void imageLayersRenderAndTransform();
+    void canvasGrowthIsAtomicAndPixelAligned();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -372,6 +373,67 @@ void AnnotationModelTest::imageLayersRenderAndTransform()
     QCOMPARE(document.renderToImage().pixelColor(5, 5), QColor(Qt::red));
     document.redo();
     QCOMPARE(document.renderToImage().pixelColor(13, 9), QColor(Qt::red));
+}
+
+void AnnotationModelTest::canvasGrowthIsAtomicAndPixelAligned()
+{
+    AnnotationDocument blank;
+    QImage blankBase(6, 4, QImage::Format_ARGB32_Premultiplied);
+    blankBase.setDevicePixelRatio(2);
+    blankBase.fill(Qt::red);
+    blank.setBaseImage(blankBase);
+    blank.setCanvasBackground(Qt::green);
+
+    QVERIFY(blank.resizeCanvas({-0.2, -0.2, 4.4, 3.4}));
+    QCOMPARE(blank.canvasRect(), QRectF(-0.5, -0.5, 5, 4));
+    QCOMPARE(blank.undoStackDepth(), 1);
+    auto rendered = blank.renderToImage();
+    QCOMPARE(rendered.size(), QSize(10, 8));
+    QCOMPARE(rendered.devicePixelRatio(), 2.0);
+    QCOMPARE(rendered.pixelColor(0, 0), QColor(Qt::green));
+    QCOMPARE(rendered.pixelColor(1, 1), QColor(Qt::red));
+    blank.undo();
+    QCOMPARE(blank.canvasRect(), QRectF(0, 0, 3, 2));
+    QCOMPARE(blank.renderToImage().size(), QSize(6, 4));
+    blank.redo();
+    QCOMPARE(blank.canvasRect(), QRectF(-0.5, -0.5, 5, 4));
+
+    AnnotationDocument document;
+    QImage base(20, 20, QImage::Format_ARGB32_Premultiplied);
+    base.setDevicePixelRatio(2);
+    base.fill(Qt::blue);
+    document.setBaseImage(base);
+    QImage source(4, 4, QImage::Format_ARGB32_Premultiplied);
+    source.setDevicePixelRatio(2);
+    source.fill(Qt::red);
+    const LayerId imageId = document.insertImage(source, {8, 8, 2, 2});
+    QVERIFY(imageId);
+
+    QMatrix4x4 translation;
+    translation.translate(-10, -10);
+    document.selectedItemWrapper()->applyTransform(translation);
+    QVERIFY(document.selectedItemWrapper()->commitChanges());
+    QCOMPARE(document.undoStackDepth(), 2);
+    QCOMPARE(document.canvasRect(), QRectF(-2, -2, 12, 12));
+    rendered = document.renderToImage();
+    QCOMPARE(rendered.size(), QSize(24, 24));
+    QCOMPARE(rendered.pixelColor(1, 1), QColor(Qt::red));
+    QCOMPARE(rendered.pixelColor(4, 4), QColor(Qt::blue));
+
+    document.undo();
+    QCOMPARE(document.canvasRect(), QRectF(0, 0, 10, 10));
+    QCOMPARE(document.selectedItemWrapper()->geometryPath().boundingRect(), QRectF(8, 8, 2, 2));
+    document.redo();
+    QCOMPARE(document.canvasRect(), QRectF(-2, -2, 12, 12));
+
+    translation.setToIdentity();
+    translation.translate(15, 15);
+    document.selectedItemWrapper()->applyTransform(translation);
+    QVERIFY(document.selectedItemWrapper()->commitChanges());
+    QCOMPARE(document.canvasRect(), QRectF(-2, -2, 17, 17));
+    QCOMPARE(document.renderToImage().size(), QSize(34, 34));
+    document.undo();
+    QCOMPARE(document.canvasRect(), QRectF(-2, -2, 12, 12));
 }
 
 int main(int argc, char **argv)

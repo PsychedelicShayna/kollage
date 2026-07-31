@@ -31,12 +31,15 @@ public:
 
     const LayerStore &layerStore() const;
     LayerStore &layerStore();
+    const CanvasState &canvasState() const;
+    void setCanvasState(const CanvasState &state);
 
     HistoryItem::shared_ptr beginLayer(const HistoryItem::shared_ptr &item);
     ListsChangedResult finishPendingLayer();
     HistoryItem::shared_ptr pendingItem() const;
 
     ListsChangedResult push(const HistoryItem::shared_ptr &item);
+    ListsChangedResult push(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas);
     ListsChangedResult removeLayer(LayerId id);
     ListsChangedResult reorderLayer(LayerId id, qsizetype index);
     ListsChangedResult commit(HistoryTransaction transaction);
@@ -58,4 +61,5 @@ private:
     HistoryItem::shared_ptr m_pendingItem;
     std::optional<qsizetype> m_cleanCursor = 0;
     LayerId m_nextId = 1;
+    CanvasState m_canvas;
 };

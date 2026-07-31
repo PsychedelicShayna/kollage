@@ -48,6 +48,7 @@ public:
     QRectF canvasRect;
     // The device pixel ratio for the document's coordinate system.
     qreal imageDpr = 1;
+    QColor canvasBackground = Qt::transparent;
     // An image size based on the canvas size and device pixel ratio.
     QSize imageSize{0, 0};
     // base image transform
@@ -85,6 +86,9 @@ public:
 
     // Set the canvas rect, device pixel ratio and image size, then reset the images.
     void setCanvas(const QRectF &rect, qreal dpr, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
+    CanvasState canvasState() const;
+    std::optional<CanvasState> grownCanvasForItem(const HistoryItem &item) const;
+    bool canAllocateCanvas(const CanvasState &state) const;
 
     // Set the transform that should apply to the base and annotation images.
     // The canvasRect's position should not be included in the transform as a translation even
@@ -112,7 +116,7 @@ public:
     // Composite the base image and layers below the given exclusive index.
     QImage rangeImage(qsizetype endLayer) const;
 
-    void addItem(const HistoryItem::shared_ptr &item);
+    bool addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas = std::nullopt);
     void reorderLayer(LayerId id, qsizetype index);
 
     // Repaint if rect size is more than 0x0 and intersects with the canvas.

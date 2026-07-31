@@ -14,6 +14,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QScreen>
+#include <cmath>
 #include <memory>
 #include <source_location>
 
@@ -33,6 +34,15 @@ QImage defaultImage(const QSize &size, qreal dpr)
 inline QRectF deviceIndependentRect(const QImage &image)
 {
     return {{0, 0}, image.deviceIndependentSize()};
+}
+
+QRectF snapOutward(const QRectF &rect, qreal dpr)
+{
+    const qreal left = std::floor(rect.left() * dpr) / dpr;
+    const qreal top = std::floor(rect.top() * dpr) / dpr;
+    const qreal right = std::ceil(rect.right() * dpr) / dpr;
+    const qreal bottom = std::ceil(rect.bottom() * dpr) / dpr;
+    return QRectF(QPointF(left, top), QPointF(right, bottom));
 }
 
 AnnotationDocument::AnnotationDocument(QObject *parent)
@@ -123,25 +133,53 @@ void AnnotationDocumentPrivate::setCanvas(const QRectF &rect, qreal dpr, const s
     }
     // Reset image cache
     baseImageCache = [this]() -> QImage {
-        if (baseImage.isNull()) {
+        auto image = defaultImage(imageSize, imageDpr);
+        if (image.isNull()) {
             return {};
         }
-        auto imageRect = deviceIndependentRect(baseImage);
-        const auto untransformedCanvasRect = invertedTransform.mapRect(canvasRect);
-        auto image = baseImage;
-        if (!untransformedCanvasRect.contains(imageRect)) {
-            imageRect = Utils::rectScaled(untransformedCanvasRect.intersected(imageRect), imageDpr);
-            image = image.copy(imageRect.toRect());
-        }
-        if (transform.isIdentity()) {
+        image.fill(canvasBackground);
+        if (baseImage.isNull()) {
             return image;
         }
-        return image.transformed(transform.toTransform(), Qt::SmoothTransformation);
+
+        const auto transformed = transform.isIdentity() ? baseImage : baseImage.transformed(transform.toTransform(), Qt::SmoothTransformation);
+        const auto transformedRect = transform.mapRect(deviceIndependentRect(baseImage));
+        QPainter painter(&image);
+        painter.drawImage(transformedRect.topLeft() - canvasRect.topLeft(), transformed);
+        painter.end();
+        return image;
     }();
     annotationsImage = defaultImage(imageSize, imageDpr);
     annotationsImage = q->annotationsImage();
     // Unconditionally repaint the whole canvas area
     setRepaintRegion();
+}
+
+CanvasState AnnotationDocumentPrivate::canvasState() const
+{
+    return {canvasRect, canvasBackground, imageDpr};
+}
+
+std::optional<CanvasState> AnnotationDocumentPrivate::grownCanvasForItem(const HistoryItem &item) const
+{
+    if (item.kind != LayerKind::Image) {
+        return std::nullopt;
+    }
+    const auto &geometry = std::get<Traits::Geometry::Opt>(item.traits());
+    if (!geometry) {
+        return std::nullopt;
+    }
+    const auto grownRect = snapOutward(canvasRect.united(geometry->path.boundingRect()), imageDpr);
+    if (grownRect == canvasRect) {
+        return std::nullopt;
+    }
+    return CanvasState{grownRect, canvasBackground, imageDpr};
+}
+
+bool AnnotationDocumentPrivate::canAllocateCanvas(const CanvasState &state) const
+{
+    const QSize size = (state.rect.size() * state.dpr).toSize();
+    return !size.isEmpty() && !defaultImage(size, state.dpr).isNull();
 }
 
 QSizeF AnnotationDocument::imageSize() const
@@ -161,10 +199,7 @@ QImage AnnotationDocument::baseImage() const
 
 QImage AnnotationDocument::canvasBaseImage() const
 {
-    if (d->baseImage.isNull() || d->baseImageCache.isNull()) {
-        return d->baseImage;
-    }
-    return d->baseImageCache;
+    return d->baseImageCache.isNull() ? d->baseImage : d->baseImageCache;
 }
 
 void AnnotationDocument::setBaseImage(const QImage &image)
@@ -174,6 +209,17 @@ void AnnotationDocument::setBaseImage(const QImage &image)
     }
     d->baseImage = image;
     d->setCanvas(deviceIndependentRect(d->baseImage), d->baseImage.devicePixelRatio(), QTransform{});
+    d->history.setCanvasState(d->canvasState());
+}
+
+void AnnotationDocument::setCanvasBackground(const QColor &background)
+{
+    if (!background.isValid() || d->canvasBackground == background) {
+        return;
+    }
+    d->canvasBackground = background;
+    d->history.setCanvasState(d->canvasState());
+    d->setCanvas(d->canvasRect, d->imageDpr);
 }
 
 void AnnotationDocument::setBaseImage(const QString &path)
@@ -190,26 +236,29 @@ void AnnotationDocument::setBaseImage(const QUrl &localFile)
 
 void AnnotationDocument::cropCanvas(const QRectF &cropRect)
 {
-    // Can't crop to nothing
     if (cropRect.isEmpty()) {
         return;
     }
+    resizeCanvas(cropRect.translated(d->canvasRect.topLeft()).intersected(d->canvasRect));
+}
 
-    // In the UI, (0,0) for the crop rect will be the top left of the current canvas rect.
-    // A crop can only make the canvas smaller.
-    auto newCanvasRect = cropRect.translated(d->canvasRect.topLeft()).intersected(d->canvasRect);
-    if (newCanvasRect == d->canvasRect) {
-        return;
+bool AnnotationDocument::resizeCanvas(const QRectF &rect)
+{
+    if (rect.isEmpty()) {
+        return false;
+    }
+    const CanvasState state{snapOutward(rect, d->imageDpr), d->canvasBackground, d->imageDpr};
+    if (state.rect == d->canvasRect || !d->canAllocateCanvas(state)) {
+        return false;
     }
 
-    auto newItem = std::make_shared<HistoryItem>();
+    auto item = std::make_shared<HistoryItem>();
     QPainterPath path;
-    path.addRect(newCanvasRect);
-    std::get<Traits::Geometry::Opt>(newItem->traits()).emplace(path);
-    std::get<Traits::Meta::Crop::Opt>(newItem->traits()).emplace();
-    // Canvas state is restored from the preceding crop transaction on undo.
-    d->setCanvas(newCanvasRect, d->imageDpr);
-    d->addItem(newItem);
+    path.addRect(state.rect);
+    std::get<Traits::Geometry::Opt>(item->traits()).emplace(path);
+    std::get<Traits::Meta::Crop::Opt>(item->traits()).emplace();
+    d->addItem(item, state);
+    return d->canvasRect == state.rect;
 }
 
 QMatrix4x4 AnnotationDocument::transform() const
@@ -247,9 +296,12 @@ void AnnotationDocument::applyTransform(const QMatrix4x4 &matrix)
     // NOTE: the order of arguments for operator* is important.
     // With a different order, the wrong scale/shear would be applied to translations.
     auto &transform = std::get<Traits::Meta::Transform::Opt>(newItem->traits()).emplace(d->transform * matrix);
-    // Transform state is restored from the preceding transform transaction on undo.
-    d->addItem(newItem);
-    d->setTransform(transform);
+    const auto diffTransform = d->invertedTransform * transform;
+    const CanvasState state{diffTransform.mapRect(d->canvasRect), d->canvasBackground, d->imageDpr};
+    if (!d->addItem(newItem, state)) {
+        return;
+    }
+    d->setCanvas(state.rect, state.dpr, transform.matrix);
 }
 
 void AnnotationDocument::clearAnnotations()
@@ -257,6 +309,7 @@ void AnnotationDocument::clearAnnotations()
     auto wasModified = d->history.isModified();
     d->setTransform({});
     auto result = d->history.clearLists();
+    d->history.setCanvasState(d->canvasState());
     d->tool->resetType();
     d->tool->resetNumber();
     deselectItem();
@@ -389,7 +442,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
                     [this, index] {
                         return rangeImage(index);
                     },
-                    rect,
+                    rect.translated(-canvasRect.topLeft()),
                     imageDpr);
                 painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
                 painter->drawImage(rect, image);
@@ -402,7 +455,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
                     [this, index] {
                         return rangeImage(index);
                     },
-                    rect,
+                    rect.translated(-canvasRect.topLeft()),
                     imageDpr);
                 painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
                 painter->drawImage(rect, image);
@@ -478,7 +531,9 @@ LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targe
     std::get<Traits::Visual::Opt>(item->traits()).emplace();
     std::get<Traits::Image::Opt>(item->traits()).emplace(image);
     Traits::initOptTuple(item->traits());
-    d->addItem(item);
+    if (!d->addItem(item)) {
+        return {};
+    }
     d->setRepaintRegion(item->renderRect());
     d->selectedItemWrapper->d->setSelectedItem(d->history.layerStore().find(item->id));
     d->tool->setType(AnnotationTool::SelectTool);
@@ -487,9 +542,10 @@ LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targe
 
 QImage AnnotationDocumentPrivate::rangeImage(qsizetype endLayer) const
 {
-    auto image = baseImage;
+    auto image = q->canvasBaseImage();
     QPainter painter(&image);
-    paintAnnotations(&painter, deviceIndependentRect(image).toAlignedRect(), endLayer);
+    painter.setTransform(renderTransform.toTransform());
+    paintAnnotations(&painter, canvasRect.toAlignedRect(), endLayer);
     painter.end();
     return image;
 }
@@ -538,13 +594,15 @@ void AnnotationDocument::undo()
         return;
     }
 
+    const auto &canvas = d->history.canvasState();
+    const bool canvasChanged = canvas != d->canvasState();
+    d->canvasBackground = canvas.background;
     if (std::get<Traits::Meta::Transform::Opt>(currentItem->traits()).has_value()) {
         const auto previous = d->history.lastTransformItem();
-        d->setTransform(previous ? std::get<Traits::Meta::Transform::Opt>(previous->traits()).value_or(Traits::Meta::Transform{}) : QMatrix4x4{});
-    }
-    if (std::get<Traits::Meta::Crop::Opt>(currentItem->traits()).has_value()) {
-        const auto previous = d->history.lastCropItem();
-        d->setCanvas(previous ? Traits::geometryPathBounds(previous->traits()) : deviceIndependentRect(d->baseImage), d->imageDpr);
+        const auto transform = previous ? std::get<Traits::Meta::Transform::Opt>(previous->traits()).value_or(Traits::Meta::Transform{}) : QMatrix4x4{};
+        d->setCanvas(canvas.rect, canvas.dpr, transform);
+    } else if (canvasChanged) {
+        d->setCanvas(canvas.rect, canvas.dpr);
     }
     d->selectedItemWrapper->d->reset();
     if (const auto selected = d->history.layerStore().find(selectedId)) {
@@ -575,11 +633,13 @@ void AnnotationDocument::redo()
         return;
     }
 
+    const auto &canvas = d->history.canvasState();
+    const bool canvasChanged = canvas != d->canvasState();
+    d->canvasBackground = canvas.background;
     if (const auto &transform = std::get<Traits::Meta::Transform::Opt>(nextItem->traits())) {
-        d->setTransform(transform.value());
-    }
-    if (std::get<Traits::Meta::Crop::Opt>(nextItem->traits()).has_value()) {
-        d->setCanvas(Traits::geometryPathBounds(nextItem->traits()), d->imageDpr);
+        d->setCanvas(canvas.rect, canvas.dpr, transform->matrix);
+    } else if (canvasChanged) {
+        d->setCanvas(canvas.rect, canvas.dpr);
     }
     d->selectedItemWrapper->d->reset();
     if (const auto selected = d->history.layerStore().find(selectedId)) {
@@ -966,19 +1026,30 @@ void AnnotationDocument::sendToBack(LayerId id)
     d->reorderLayer(id, 0);
 }
 
-void AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item)
+bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas)
 {
-    auto wasModified = history.isModified();
-    auto result = history.push(item);
-    if (result.undoListChanged) {
-        Q_EMIT q->undoStackDepthChanged();
+    const auto nextCanvas = canvas ? canvas : grownCanvasForItem(*item);
+    if (nextCanvas && !canAllocateCanvas(*nextCanvas)) {
+        return false;
     }
+
+    const auto wasModified = history.isModified();
+    const auto result = history.push(item, nextCanvas);
+    if (!result.undoListChanged) {
+        return false;
+    }
+    if (nextCanvas) {
+        canvasBackground = nextCanvas->background;
+        setCanvas(nextCanvas->rect, nextCanvas->dpr);
+    }
+    Q_EMIT q->undoStackDepthChanged();
     if (result.redoListChanged) {
         Q_EMIT q->redoStackDepthChanged();
     }
     if (wasModified != history.isModified()) {
         Q_EMIT q->modifiedChanged();
     }
+    return true;
 }
 void AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
 {
@@ -1157,7 +1228,11 @@ bool SelectedItemWrapper::commitChanges()
             Q_EMIT d->document->modifiedChanged();
         }
     }
-    d->document->d->addItem(temp);
+    if (!d->document->d->addItem(temp)) {
+        d->reset();
+        d->setSelectedItem(selectedItem);
+        return false;
+    }
     d->setSelectedItem(d->document->d->history.layerStore().find(temp->id));
     return true;
 }

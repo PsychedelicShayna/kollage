@@ -151,6 +151,7 @@ public:
     /// Set the base image. Based on the base image, also set image size, image device pixel ratio
     // and canvas rect. Cannot be undone.
     void setBaseImage(const QImage &image);
+    void setCanvasBackground(const QColor &background);
 
     /*!
      * \qmlmethod void AnnotationDocument::setBaseImage(string path)
@@ -172,6 +173,7 @@ public:
      * Hide annotations that do not intersect with the rectangle and crop the image.
      */
     Q_INVOKABLE void cropCanvas(const QRectF &cropRect);
+    Q_INVOKABLE bool resizeCanvas(const QRectF &rect);
 
     /*!
      * Get the whole image transform
