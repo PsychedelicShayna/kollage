@@ -33,6 +33,8 @@ public:
     LayerStore &layerStore();
     const CanvasState &canvasState() const;
     void setCanvasState(const CanvasState &state);
+    const SelectionState &selectionState() const;
+    void setSelectionState(const SelectionState &state);
 
     HistoryItem::shared_ptr beginLayer(const HistoryItem::shared_ptr &item);
     ListsChangedResult finishPendingLayer();
@@ -62,4 +64,5 @@ private:
     std::optional<qsizetype> m_cleanCursor = 0;
     LayerId m_nextId = 1;
     CanvasState m_canvas;
+    SelectionState m_selection;
 };

@@ -26,6 +26,7 @@ public:
     QPointF localHoverPosition;
     QPointF localPressPosition;
     QPointF lastDocumentPressPos;
+    QPointF lastDocumentMovePos;
     bool isHovered = false;
     bool isPressed = false;
     bool allowDraggingSelection = false;
@@ -42,6 +43,8 @@ public:
     int overlapCycleTotal = 0;
     quint64 contentGeneration = 0;
     quint64 overlapCycleGeneration = 0;
+    QRectF rubberBand;
+    bool rubberBandActive = false;
 
     AnnotationViewportPrivate(AnnotationViewport *q)
         : q(q)
@@ -279,6 +282,16 @@ int AnnotationViewport::overlapCycleTotal() const
     return d->overlapCycleTotal;
 }
 
+QRectF AnnotationViewport::rubberBand() const
+{
+    return d->rubberBand;
+}
+
+bool AnnotationViewport::rubberBandActive() const
+{
+    return d->rubberBandActive;
+}
+
 void AnnotationViewportPrivate::setOverlapCycleFeedback(int current, int total)
 {
     if (overlapCycleCurrent == current && overlapCycleTotal == total) {
@@ -359,8 +372,10 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
     auto [dx, dy] = d->inputOffset();
     transform.translate(dx, dy);
     d->lastDocumentPressPos = transform.map(pressPos);
+    d->lastDocumentMovePos = d->lastDocumentPressPos;
 
     const bool middlePress = event->button() == Qt::MiddleButton;
+    bool hitSelection = false;
     if (middlePress || toolType == AnnotationTool::SelectTool) {
         if (middlePress) {
             if (d->document->d->history.pendingItem()) {
@@ -370,17 +385,39 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
             }
             d->middleSelecting = true;
             d->ignoreLeftReleaseAfterMiddleInterrupt = event->buttons().testFlag(Qt::LeftButton);
+            if (d->rubberBandActive) {
+                d->rubberBand = {};
+                d->rubberBandActive = false;
+                Q_EMIT rubberBandChanged();
+            }
         }
         auto margin = 4;
         QRectF forgivingRect{pressPos, QSizeF{0, 0}};
         forgivingRect.adjust(-margin, -margin, margin, margin);
-        d->document->selectItem(transform.mapRect(forgivingRect));
+        const auto hits = d->document->itemsAt(transform.mapRect(forgivingRect));
+        const auto hit = hits.value(0);
+        hitSelection = hit != 0;
+        if (!middlePress && event->modifiers().testFlag(Qt::ShiftModifier)) {
+            d->document->toggleItemSelection(transform.mapRect(forgivingRect));
+        } else if (hit && d->document->d->selectedIds.contains(hit)) {
+            auto selection = d->document->d->selectionState();
+            selection.primary = hit;
+            d->document->d->setSelection(selection);
+        } else if (hit) {
+            d->document->selectLayer(hit);
+        } else if (!middlePress) {
+            d->rubberBand = QRectF(pressPos, pressPos);
+            d->rubberBandActive = true;
+            Q_EMIT rubberBandChanged();
+        } else {
+            d->document->deselectItem();
+        }
     } else {
         wrapper->commitChanges();
         d->document->beginItem(d->lastDocumentPressPos);
     }
 
-    d->allowDraggingSelection = (middlePress || toolType == AnnotationTool::SelectTool) && wrapper->hasSelection();
+    d->allowDraggingSelection = (middlePress || toolType == AnnotationTool::SelectTool) && hitSelection && wrapper->hasSelection();
 
     d->setHoveredMousePath({});
     d->setPressPosition(pressPos);
@@ -401,12 +438,16 @@ void AnnotationViewport::mouseMoveEvent(QMouseEvent *event)
     auto [dx, dy] = d->inputOffset();
     transform.translate(dx, dy);
     auto wrapper = d->document->selectedItemWrapper();
-    if ((d->middleSelecting || tool->type() == AnnotationTool::SelectTool) && wrapper->hasSelection() && d->allowDraggingSelection) {
-        auto documentMousePos = transform.map(mousePos);
-        auto delta = wrapper->d->transform.inverted().map(documentMousePos - d->lastDocumentPressPos);
+    if (d->rubberBandActive) {
+        d->rubberBand = QRectF(d->localPressPosition, mousePos).normalized();
+        Q_EMIT rubberBandChanged();
+    } else if ((d->middleSelecting || tool->type() == AnnotationTool::SelectTool) && wrapper->hasSelection() && d->allowDraggingSelection) {
+        const auto documentMousePos = transform.map(mousePos);
+        const auto delta = documentMousePos - d->lastDocumentMovePos;
         QMatrix4x4 matrix;
         matrix.translate(delta.x(), delta.y());
-        wrapper->applyTransform(matrix);
+        d->document->applySelectionTransform(matrix);
+        d->lastDocumentMovePos = documentMousePos;
     } else if (tool->isCreationTool()) {
         using ContinueOptions = AnnotationDocument::ContinueOptions;
         using ContinueOption = AnnotationDocument::ContinueOption;
@@ -432,9 +473,8 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
     }
 
     if (event->button() == Qt::MiddleButton && d->middleSelecting) {
-        auto wrapper = d->document->selectedItemWrapper();
-        if (wrapper->hasSelection()) {
-            wrapper->commitChanges();
+        if (d->document->selectedItemWrapper()->hasSelection()) {
+            d->document->commitSelectionTransform();
         }
         d->middleSelecting = false;
         d->allowDraggingSelection = false;
@@ -444,6 +484,26 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
     }
     if (event->button() == Qt::LeftButton && d->ignoreLeftReleaseAfterMiddleInterrupt) {
         d->ignoreLeftReleaseAfterMiddleInterrupt = false;
+        if (d->rubberBandActive) {
+            d->rubberBand = {};
+            d->rubberBandActive = false;
+            Q_EMIT rubberBandChanged();
+        }
+        event->accept();
+        return;
+    }
+
+    if (event->button() == Qt::LeftButton && d->rubberBandActive) {
+        auto transform = d->document->d->inputTransform;
+        auto [dx, dy] = d->inputOffset();
+        transform.translate(dx, dy);
+        const auto band = d->rubberBand;
+        d->rubberBand = {};
+        d->rubberBandActive = false;
+        Q_EMIT rubberBandChanged();
+        d->document->selectItems(transform.mapRect(band));
+        d->allowDraggingSelection = false;
+        d->setPressed(false);
         event->accept();
         return;
     }
@@ -457,7 +517,7 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
         && !d->document->isCurrentItemValid()) {
         d->document->d->popCurrentItem();
     } else if (toolType == AnnotationTool::SelectTool && wrapper->hasSelection()) {
-        wrapper->commitChanges();
+        d->document->commitSelectionTransform();
     } else if (!selectedOptions.testFlag(AnnotationTool::TextOption)) {
         d->document->deselectItem();
     }

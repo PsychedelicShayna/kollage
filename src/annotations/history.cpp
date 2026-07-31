@@ -68,6 +68,16 @@ void History::setCanvasState(const CanvasState &state)
     m_canvas = state;
 }
 
+const SelectionState &History::selectionState() const
+{
+    return m_selection;
+}
+
+void History::setSelectionState(const SelectionState &state)
+{
+    m_selection = state;
+}
+
 HistoryItem::shared_ptr History::beginLayer(const HistoryItem::shared_ptr &item)
 {
     if (!item || m_pendingItem) {
@@ -178,9 +188,14 @@ History::ListsChangedResult History::commit(HistoryTransaction transaction)
         }
         ++appliedCount;
     }
+    if (transaction.selectionAfter) {
+        m_selection = *transaction.selectionAfter;
+    }
     dropRedo();
     if (transaction.item && transaction.item->id != 0) {
-        transaction.item = m_layers.find(transaction.item->id);
+        if (const auto current = m_layers.find(transaction.item->id)) {
+            transaction.item = current;
+        }
     }
     m_transactions.append(std::move(transaction));
     ++m_cursor;
@@ -224,6 +239,9 @@ bool History::undo()
             return false;
         }
     }
+    if (transaction.selectionBefore) {
+        m_selection = *transaction.selectionBefore;
+    }
     --m_cursor;
     return true;
 }
@@ -242,6 +260,9 @@ bool History::redo()
             return false;
         }
     }
+    if (transaction.selectionAfter) {
+        m_selection = *transaction.selectionAfter;
+    }
     ++m_cursor;
     return true;
 }
@@ -255,6 +276,7 @@ History::ListsChangedResult History::clearLists()
     m_transactions.clear();
     m_cursor = 0;
     m_cleanCursor = 0;
+    m_selection = {};
     return {undoChanged, redoChanged};
 }
 

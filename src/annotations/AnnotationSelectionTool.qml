@@ -5,6 +5,7 @@
  */
 
 import QtQuick
+import org.kde.kirigami as Kirigami
 import org.kollage
 import 'private' as P
 
@@ -14,8 +15,9 @@ AnimatedLoader {
     readonly property AnnotationDocument document: viewport.document
     readonly property bool shouldShow: enabled
         && document.tool.type === AnnotationTool.SelectTool
-        && document.selectedItem.hasSelection
-        && (document.selectedItem.options & AnnotationTool.TextOption) === 0
+        && (viewport.rubberBandActive
+            || document.selectedItem.hasSelection
+                && (document.multipleSelection || (document.selectedItem.options & AnnotationTool.TextOption) === 0))
     property bool dragging: root.shouldShow ? (item?.dragging ?? false) : false
     property bool hovered: root.shouldShow ? (item?.hovered ?? false) : false
 
@@ -34,11 +36,23 @@ AnimatedLoader {
 
         focus: true
 
+        Rectangle {
+            x: root.viewport.rubberBand.x
+            y: root.viewport.rubberBand.y
+            width: root.viewport.rubberBand.width
+            height: root.viewport.rubberBand.height
+            visible: root.viewport.rubberBandActive
+            color: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g,
+                           Kirigami.Theme.highlightColor.b, 0.12)
+            border.color: Kirigami.Theme.highlightColor
+            border.width: 1 / Screen.devicePixelRatio
+        }
+
         P.DashedOutline {
             id: outline
-            svgPath: root.document.selectedItem.mousePath.svgPath
+            svgPath: root.document.selectionPath.svgPath
             // Invisible when empty because of scaling/flickering issues when the path becomes empty
-            visible: !root.document.selectedItem.mousePath.empty
+            visible: !root.document.selectionPath.empty
             strokeWidth: Utils.clamp(Utils.dprRound(1, Screen.devicePixelRatio),
                                      1 / Screen.devicePixelRatio) / Utils.combinedScale(root.document.transform) / root.viewport.scale
             transformOrigin: Item.TopLeft
@@ -65,6 +79,8 @@ AnimatedLoader {
 
             visible: root.document.selectedItem.hasSelection
                 && (root.document.selectedItem.options & AnnotationTool.NumberOption) === 0
+                && (!root.document.multipleSelection || (edges & (Qt.LeftEdge | Qt.RightEdge)) !== 0
+                    && (edges & (Qt.TopEdge | Qt.BottomEdge)) !== 0)
             enabled: visible
 
             HoverHandler {
@@ -95,10 +111,11 @@ AnimatedLoader {
                                                              documentMousePos.y - lastDocumentPos.y,
                                                              effectiveEdges,
                                                              root.document,
-                                                             root.document.selectedItem.image,
+                                                             root.document.multipleSelection
+                                                                 || root.document.selectedItem.image,
                                                              centroid.modifiers & Qt.ControlModifier)
                     effectiveEdges = map.edges
-                    root.document.selectedItem.applyTransform(map.matrix)
+                    root.document.applySelectionTransform(map.matrix)
                     lastDocumentPos = documentMousePos;
                 }
                 // DragHandler::activeChanged is emitted before DragHandler::translationChanged.
@@ -108,7 +125,7 @@ AnimatedLoader {
                     lastDocumentPos = Utils.sceneToDocumentPoint(centroid.scenePressPosition, root.viewport)
                     effectiveEdges = handle.edges
                 } else {
-                    root.document.selectedItem.commitChanges()
+                    root.document.commitSelectionTransform()
                 }
             }
         }
@@ -116,7 +133,7 @@ AnimatedLoader {
             id: resizeHandles
             property rect rect: Qt.rect(0, 0, 0, 0)
             Binding on rect {
-                value: root.document.renderTransform.mapRect(root.document.selectedItem.mousePath.boundingRect)
+                value: root.document.renderTransform.mapRect(root.document.selectionBounds)
                 when: root.shouldShow
                 restoreMode: Binding.RestoreNone
             }

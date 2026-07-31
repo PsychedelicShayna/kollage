@@ -103,9 +103,18 @@ struct ResizeCanvas {
     CanvasState after;
 };
 
+struct SelectionState {
+    QList<LayerId> ids;
+    LayerId primary = 0;
+
+    bool operator==(const SelectionState &other) const = default;
+};
+
 using HistoryDelta = std::variant<InsertLayer, RemoveLayer, UpdateLayer, ReorderLayer, ResizeCanvas>;
 
 struct HistoryTransaction {
     QList<HistoryDelta> deltas;
     LayerRecord::shared_ptr item;
+    std::optional<SelectionState> selectionBefore;
+    std::optional<SelectionState> selectionAfter;
 };

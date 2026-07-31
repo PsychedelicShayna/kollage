@@ -290,7 +290,7 @@ public:
         }
 
         const auto pathSize = [&]() -> QSizeF {
-            const auto rect = document->selectedItemWrapper()->geometryPath().boundingRect();
+            const auto rect = document->selectionGeometryBounds();
             const auto size = documentTransform.map(QPointF{rect.width(), rect.height()});
             return {std::abs(size.x()), std::abs(size.y())};
         }();
