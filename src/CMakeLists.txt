@@ -51,6 +51,8 @@ target_sources(Kollage PRIVATE
     annotations/annotationviewport.h
     annotations/history.cpp
     annotations/history.h
+    annotations/layerstore.cpp
+    annotations/layerstore.h
     annotations/qmlpainterpath.cpp
     annotations/qmlpainterpath.h
     annotations/stackblur.cpp
@@ -123,6 +125,7 @@ ecm_generate_headers(Kollage_FORWARDING_HEADERS
         AnnotationDocument
         AnnotationTool
         AnnotationViewport
+        LayerStore
     PREFIX Kollage
     REQUIRED_HEADERS Kollage_HEADERS
     RELATIVE annotations

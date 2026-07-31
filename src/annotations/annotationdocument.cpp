@@ -55,12 +55,12 @@ SelectedItemWrapper *AnnotationDocument::selectedItemWrapper() const
 
 int AnnotationDocument::undoStackDepth() const
 {
-    return d->history.undoList().size();
+    return d->history.undoDepth();
 }
 
 int AnnotationDocument::redoStackDepth() const
 {
-    return d->history.redoList().size();
+    return d->history.redoDepth();
 }
 
 bool AnnotationDocument::isModified() const
@@ -73,9 +73,7 @@ void AnnotationDocument::setModified(bool modified)
     if (modified == d->history.isModified()) {
         return;
     }
-    const auto undoList = d->history.undoList();
-    const auto &item = modified || undoList.empty() ? nullptr : undoList.back();
-    if (d->history.setUnmodifiedId(item)) {
+    if (d->history.setModified(modified)) {
         Q_EMIT modifiedChanged();
     }
 }
@@ -209,17 +207,7 @@ void AnnotationDocument::cropCanvas(const QRectF &cropRect)
     path.addRect(newCanvasRect);
     std::get<Traits::Geometry::Opt>(newItem->traits()).emplace(path);
     std::get<Traits::Meta::Crop::Opt>(newItem->traits()).emplace();
-    const auto &undoList = d->history.undoList();
-    for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
-        const auto item = *it;
-        if (!item) {
-            continue;
-        }
-        if (std::get<Traits::Meta::Crop::Opt>(item->traits()).has_value()) {
-            HistoryItem::setItemRelations(item, newItem);
-            break;
-        }
-    }
+    // Canvas state is restored from the preceding crop transaction on undo.
     d->setCanvas(newCanvasRect, d->imageDpr);
     d->addItem(newItem);
 }
@@ -259,17 +247,7 @@ void AnnotationDocument::applyTransform(const QMatrix4x4 &matrix)
     // NOTE: the order of arguments for operator* is important.
     // With a different order, the wrong scale/shear would be applied to translations.
     auto &transform = std::get<Traits::Meta::Transform::Opt>(newItem->traits()).emplace(d->transform * matrix);
-    const auto &undoList = d->history.undoList();
-    for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
-        const auto &item = *it;
-        if (!item) {
-            continue;
-        }
-        if (std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value()) {
-            HistoryItem::setItemRelations(item, newItem);
-            break;
-        }
-    }
+    // Transform state is restored from the preceding transform transaction on undo.
     d->addItem(newItem);
     d->setTransform(transform);
 }
@@ -314,125 +292,115 @@ void AnnotationDocumentPrivate::paintImageView(QPainter *painter, const QImage &
     }
 }
 
-void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegion &region, std::optional<History::SubRange> range) const
+void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegion &region, qsizetype endLayer) const
 {
     if (!painter || region.isEmpty()) {
         return;
     }
-    const auto &undoList = history.undoList();
-    if (undoList.empty() || (range && range->empty())) {
+
+    const auto &layers = history.layerStore().layers();
+    if (endLayer < 0 || endLayer > layers.size()) {
+        endLayer = layers.size();
+    }
+    if (endLayer == 0) {
         return;
     }
-    if (!range) {
-        range.emplace(undoList);
-    }
 
-    const auto begin = range->begin();
-    const auto end = range->end();
-    // Only highlighter needs the base image to be rendered underneath itself to function correctly.
-    const bool hasHighlighter = std::any_of(begin, end, [this, &region](const HistoryItem::const_shared_ptr &item) {
-        const auto &renderedItem = item == selectedItemWrapper->d->selectedItem ? tempItem : item;
-        if (!renderedItem) {
+    const auto selectedId = selectedItemWrapper->d->selectedItem.expired() ? LayerId{} : selectedItemWrapper->d->selectedItem.lock()->id;
+    const auto renderedLayer = [this, selectedId](const HistoryItem::const_shared_ptr &layer) {
+        return layer && layer->id == selectedId && tempItem ? HistoryItem::const_shared_ptr(tempItem) : layer;
+    };
+
+    const bool hasHighlighter = std::any_of(layers.cbegin(), layers.cbegin() + endLayer, [&](const auto &layer) {
+        const auto rendered = renderedLayer(layer);
+        if (!rendered || !rendered->visibleTraits()) {
             return false;
         }
-        auto &visual = std::get<Traits::Visual::Opt>(renderedItem->traits());
-        if (!visual) {
-            return false;
-        }
-        return std::get<Traits::Highlight::Opt>(renderedItem->traits()).has_value() //
-            && history.itemVisible(item) && region.intersects(visual->rect.toAlignedRect());
+        const auto &visual = std::get<Traits::Visual::Opt>(rendered->traits());
+        return visual && std::get<Traits::Highlight::Opt>(rendered->traits()).has_value() && region.intersects(visual->rect.toAlignedRect());
     });
     if (hasHighlighter) {
-        bool hasDifferentClip = false;
-        QRegion oldRegion;
-        if (painter->hasClipping()) {
-            oldRegion = painter->clipRegion();
-            hasDifferentClip = oldRegion != region;
-            if (hasDifferentClip) {
-                painter->setClipRegion(region);
-            }
+        const bool hadClip = painter->hasClipping();
+        const QRegion oldClip = hadClip ? painter->clipRegion() : QRegion{};
+        if (!hadClip || oldClip != region) {
+            painter->setClipRegion(region);
         }
-        auto transform = painter->transform();
+        const auto oldTransform = painter->transform();
         painter->setTransform({});
         paintImageView(painter, q->canvasBaseImage());
-        painter->setTransform(transform);
-        if (hasDifferentClip) {
-            painter->setClipRegion(oldRegion);
+        painter->setTransform(oldTransform);
+        if (hadClip) {
+            painter->setClipRegion(oldClip);
+        } else {
+            painter->setClipping(false);
         }
     }
-    for (auto it = begin; it != end; ++it) {
-        const auto item = *it;
-        if (!history.itemVisible(item)) {
+
+    for (qsizetype index = 0; index < endLayer; ++index) {
+        const auto rendered = renderedLayer(layers[index]);
+        if (!rendered || !rendered->visibleTraits()) {
             continue;
         }
-        // Render the temporary item instead if this item is selected.
-        const auto isSelected = item == selectedItemWrapper->d->selectedItem;
-        const auto &renderedItem = isSelected ? tempItem : item;
-        if (!renderedItem) {
-            continue;
-        }
-        auto &visual = std::get<Traits::Visual::Opt>(renderedItem->traits());
-        if (!region.intersects(visual->rect.toAlignedRect())) {
+        const auto &visual = std::get<Traits::Visual::Opt>(rendered->traits());
+        if (!visual || !region.intersects(visual->rect.toAlignedRect())) {
             continue;
         }
 
         painter->setRenderHints({QPainter::Antialiasing, QPainter::TextAntialiasing});
         painter->setPen(Qt::NoPen);
         painter->setBrush(Qt::NoBrush);
-
-        auto &highlight = std::get<Traits::Highlight::Opt>(renderedItem->traits());
+        const auto &highlight = std::get<Traits::Highlight::Opt>(rendered->traits());
         painter->setCompositionMode(highlight ? highlight->compositionMode : QPainter::CompositionMode_SourceOver);
 
-        // Draw the shadow if existent
-        auto &shadow = std::get<Traits::Shadow::Opt>(renderedItem->traits());
+        const auto &shadow = std::get<Traits::Shadow::Opt>(rendered->traits());
         if (shadow && shadow->enabled) {
-            QImage image = Utils::shapeShadow(renderedItem->traits());
             painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
-            painter->drawImage(visual->rect, image);
+            painter->drawImage(visual->rect, Utils::shapeShadow(rendered->traits()));
         }
 
-        auto &geometry = std::get<Traits::Geometry::Opt>(renderedItem->traits());
-        if (auto &fillOpt = std::get<Traits::Fill::Opt>(renderedItem->traits())) {
-            using namespace Traits;
+        const auto &geometry = std::get<Traits::Geometry::Opt>(rendered->traits());
+        if (auto &fillOpt = std::get<Traits::Fill::Opt>(rendered->traits())) {
             auto &fill = fillOpt.value();
             switch (fill.index()) {
-            case Fill::Brush:
-                painter->setBrush(std::get<Fill::Brush>(fill));
+            case Traits::Fill::Brush:
+                painter->setBrush(std::get<Traits::Fill::Brush>(fill));
                 painter->drawPath(geometry->path);
                 break;
             case Traits::Fill::Blur: {
-                auto &blur = std::get<Fill::Blur>(fill);
-                auto untilNow = History::SubRange{begin, it};
-                auto getImage = [this, untilNow] {
-                    return rangeImage(untilNow);
-                };
+                auto &blur = std::get<Traits::Fill::Blur>(fill);
                 const auto &rect = geometry->path.boundingRect();
-                const auto &image = blur.image(getImage, rect, imageDpr);
+                const auto image = blur.image(
+                    [this, index] {
+                        return rangeImage(index);
+                    },
+                    rect,
+                    imageDpr);
                 painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
                 painter->drawImage(rect, image);
-            } break;
+                break;
+            }
             case Traits::Fill::Pixelate: {
-                auto &pixelate = std::get<Fill::Pixelate>(fill);
-                auto untilNow = History::SubRange{begin, it};
-                auto getImage = [this, untilNow] {
-                    return rangeImage(untilNow);
-                };
+                auto &pixelate = std::get<Traits::Fill::Pixelate>(fill);
                 const auto &rect = geometry->path.boundingRect();
-                const auto &image = pixelate.image(getImage, rect, imageDpr);
+                const auto image = pixelate.image(
+                    [this, index] {
+                        return rangeImage(index);
+                    },
+                    rect,
+                    imageDpr);
                 painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
                 painter->drawImage(rect, image);
-            } break;
+                break;
+            }
             default:
                 break;
             }
         }
-
-        if (auto &stroke = std::get<Traits::Stroke::Opt>(renderedItem->traits())) {
+        if (const auto &stroke = std::get<Traits::Stroke::Opt>(rendered->traits())) {
             painter->setBrush(stroke->pen.brush());
             painter->drawPath(stroke->path);
         }
-
-        if (auto &text = std::get<Traits::Text::Opt>(renderedItem->traits())) {
+        if (const auto &text = std::get<Traits::Text::Opt>(rendered->traits())) {
             painter->setBrush(Qt::NoBrush);
             painter->setPen(text->brush.color());
             painter->setFont(text->font);
@@ -478,12 +446,12 @@ bool AnnotationDocument::saveImage(const QString &path) const
     return renderToImage().save(path);
 }
 
-QImage AnnotationDocumentPrivate::rangeImage(History::SubRange range) const
+QImage AnnotationDocumentPrivate::rangeImage(qsizetype endLayer) const
 {
     auto image = baseImage;
-    QPainter p(&image);
-    paintAnnotations(&p, deviceIndependentRect(image).toAlignedRect(), range);
-    p.end();
+    QPainter painter(&image);
+    paintAnnotations(&painter, deviceIndependentRect(image).toAlignedRect(), endLayer);
+    painter.end();
     return image;
 }
 
@@ -514,81 +482,40 @@ HistoryItem::shared_ptr AnnotationDocumentPrivate::popCurrentItem()
 
 HistoryItem::const_shared_ptr AnnotationDocumentPrivate::itemAt(const QRectF &rect) const
 {
-    const auto &undoList = history.undoList();
-    // Precisely the first time so that users can get exactly what they click.
-    for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
-        const auto item = *it;
-        if (history.itemVisible(item)) {
-            auto &interactive = std::get<Traits::Interactive::Opt>(item->traits());
-            if (interactive->path.contains(rect.center())) {
-                return item;
-            }
-        }
-    }
-    // If rect has no width or height
-    if (rect.isNull()) {
-        return nullptr;
-    }
-    // Forgiving if that failed so that you don't need to be perfect.
-    for (auto it = std::ranges::crbegin(undoList); it != std::ranges::crend(undoList); ++it) {
-        const auto item = *it;
-        if (history.itemVisible(item)) {
-            QPainterPath path(rect.topLeft());
-            path.addEllipse(rect);
-            auto &interactive = std::get<Traits::Interactive::Opt>(item->traits());
-            if (interactive->path.intersects(path)) {
-                return item;
-            }
-        }
-    }
-    return nullptr;
+    const auto hits = q->itemsAt(rect);
+    return hits.empty() ? nullptr : history.layerStore().find(hits.front());
 }
 
 void AnnotationDocument::undo()
 {
-    const auto &undoList = d->history.undoList();
-    const auto undoCount = undoList.size();
-    if (!undoCount) {
+    const auto currentItem = d->history.currentItem();
+    if (!currentItem) {
+        return;
+    }
+    const bool wasModified = d->history.isModified();
+    const LayerId selectedId = selectedLayerId();
+    d->setRepaintRegion(RepaintType::Annotations);
+    if (!d->history.undo()) {
         return;
     }
 
-    auto wasModified = d->history.isModified();
-    auto currentItem = d->history.currentItem();
-    auto prevItem = undoCount > 1 ? undoList[undoCount - 2] : nullptr;
-    d->setRepaintRegion(currentItem->renderRect());
-    if (prevItem) {
-        d->setRepaintRegion(prevItem->renderRect());
-    }
-    if (auto text = std::get<Traits::Text::Opt>(currentItem->traits())) {
-        if (text->index() == Traits::Text::Number) {
-            d->tool->setNumber(std::get<Traits::Text::Number>(text.value()));
-        }
-    }
-    if (std::get<Traits::Meta::Transform::Opt>(currentItem->traits())) {
-        auto parent = currentItem->parent().lock();
-        if (parent) {
-            d->setTransform(std::get<Traits::Meta::Transform::Opt>(parent->traits()).value_or(Traits::Meta::Transform{}));
-        } else {
-            d->setTransform({});
-        }
+    if (std::get<Traits::Meta::Transform::Opt>(currentItem->traits()).has_value()) {
+        const auto previous = d->history.lastTransformItem();
+        d->setTransform(previous ? std::get<Traits::Meta::Transform::Opt>(previous->traits()).value_or(Traits::Meta::Transform{}) : QMatrix4x4{});
     }
     if (std::get<Traits::Meta::Crop::Opt>(currentItem->traits()).has_value()) {
-        auto parent = currentItem->parent().lock();
-        if (parent) {
-            d->setCanvas(Traits::geometryPathBounds(parent->traits()), d->imageDpr);
-        } else {
-            d->setCanvas(deviceIndependentRect(d->baseImage), d->imageDpr);
-        }
+        const auto previous = d->history.lastCropItem();
+        d->setCanvas(previous ? Traits::geometryPathBounds(previous->traits()) : deviceIndependentRect(d->baseImage), d->imageDpr);
     }
-    if (currentItem == d->selectedItemWrapper->d->selectedItem.lock()) {
-        if (prevItem && currentItem->hasParent() && (prevItem == currentItem->parent())) {
-            d->selectedItemWrapper->d->setSelectedItem(prevItem);
-        } else {
-            deselectItem();
-        }
+    d->selectedItemWrapper->d->reset();
+    if (const auto selected = d->history.layerStore().find(selectedId)) {
+        d->selectedItemWrapper->d->setSelectedItem(selected);
+    } else {
+        deselectItem();
     }
-    d->history.undo();
-
+    if (const auto text = std::get<Traits::Text::Opt>(currentItem->traits()); text && text->index() == Traits::Text::Number) {
+        d->tool->setNumber(std::get<Traits::Text::Number>(text.value()));
+    }
     Q_EMIT undoStackDepthChanged();
     Q_EMIT redoStackDepthChanged();
     if (wasModified != d->history.isModified()) {
@@ -598,38 +525,32 @@ void AnnotationDocument::undo()
 
 void AnnotationDocument::redo()
 {
-    const auto &redoList = d->history.redoList();
-    if (redoList.empty()) {
+    const auto nextItem = d->history.nextItem();
+    if (!nextItem) {
+        return;
+    }
+    const bool wasModified = d->history.isModified();
+    const LayerId selectedId = selectedLayerId();
+    d->setRepaintRegion(RepaintType::Annotations);
+    if (!d->history.redo()) {
         return;
     }
 
-    auto wasModified = d->history.isModified();
-    auto currentItem = d->history.currentItem();
-    auto nextItem = *std::ranges::crbegin(redoList);
-    d->setRepaintRegion(nextItem->renderRect());
-    if (currentItem) {
-        d->setRepaintRegion(currentItem->renderRect());
-    }
-    if (auto text = std::get<Traits::Text::Opt>(nextItem->traits())) {
-        if (text->index() == Traits::Text::Number) {
-            d->tool->setNumber(std::get<Traits::Text::Number>(text.value()) + 1);
-        }
-    }
-    if (auto &transform = std::get<Traits::Meta::Transform::Opt>(nextItem->traits())) {
-        d->setTransform(std::get<Traits::Meta::Transform::Opt>(nextItem->traits()).value_or(Traits::Meta::Transform{}));
+    if (const auto &transform = std::get<Traits::Meta::Transform::Opt>(nextItem->traits())) {
+        d->setTransform(transform.value());
     }
     if (std::get<Traits::Meta::Crop::Opt>(nextItem->traits()).has_value()) {
         d->setCanvas(Traits::geometryPathBounds(nextItem->traits()), d->imageDpr);
     }
-    if (currentItem && currentItem == d->selectedItemWrapper->d->selectedItem) {
-        if (nextItem == currentItem->child()) {
-            d->selectedItemWrapper->d->setSelectedItem(nextItem);
-        } else {
-            deselectItem();
-        }
+    d->selectedItemWrapper->d->reset();
+    if (const auto selected = d->history.layerStore().find(selectedId)) {
+        d->selectedItemWrapper->d->setSelectedItem(selected);
+    } else {
+        deselectItem();
     }
-    d->history.redo();
-
+    if (const auto text = std::get<Traits::Text::Opt>(nextItem->traits()); text && text->index() == Traits::Text::Number) {
+        d->tool->setNumber(std::get<Traits::Text::Number>(text.value()) + 1);
+    }
     Q_EMIT undoStackDepthChanged();
     Q_EMIT redoStackDepthChanged();
     if (wasModified != d->history.isModified()) {
@@ -648,7 +569,6 @@ void AnnotationDocument::beginItem(const QPointF &point)
         return;
     }
 
-    auto wasModified = d->history.isModified();
     // if the last item was not valid, discard it (for instance a rectangle with 0 size)
     if (!isCurrentItemValid()) {
         auto result = d->history.pop();
@@ -669,6 +589,40 @@ void AnnotationDocument::beginItem(const QPointF &point)
 
     auto toolType = d->tool->type();
     auto toolOptions = d->tool->options();
+    switch (toolType) {
+    case FreehandTool:
+        temp.kind = LayerKind::Freehand;
+        break;
+    case HighlighterTool:
+        temp.kind = LayerKind::Highlighter;
+        break;
+    case LineTool:
+        temp.kind = LayerKind::Line;
+        break;
+    case ArrowTool:
+        temp.kind = LayerKind::Arrow;
+        break;
+    case RectangleTool:
+        temp.kind = LayerKind::Rectangle;
+        break;
+    case EllipseTool:
+        temp.kind = LayerKind::Ellipse;
+        break;
+    case BlurTool:
+        temp.kind = LayerKind::Blur;
+        break;
+    case PixelateTool:
+        temp.kind = LayerKind::Pixelate;
+        break;
+    case TextTool:
+        temp.kind = LayerKind::Text;
+        break;
+    case NumberTool:
+        temp.kind = LayerKind::Number;
+        break;
+    default:
+        break;
+    }
     if (toolType == BlurTool) {
         auto &fill = std::get<Traits::Fill::Opt>(temp.traits());
         fill.emplace(Traits::ImageEffects::Blur{d->tool->strength()});
@@ -711,17 +665,14 @@ void AnnotationDocument::beginItem(const QPointF &point)
 
     auto newItem = std::make_shared<HistoryItem>(std::move(temp));
     d->setRepaintRegion(newItem->renderRect());
-    d->addItem(newItem);
+    d->history.beginLayer(newItem);
     d->selectedItemWrapper->d->setSelectedItem(newItem);
-    if (!wasModified) {
-        Q_EMIT modifiedChanged();
-    }
 }
 
 void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions options)
 {
     const auto &currentItem = d->history.currentItem();
-    bool isSelected = d->selectedItemWrapper->d->selectedItem == currentItem;
+    bool isSelected = d->selectedItemWrapper->d->selectedItem.lock() == currentItem;
     const auto &item = isSelected ? d->tempItem : currentItem;
     if (!d->tool->isCreationTool() || !item || !Traits::canBeVisible(item->traits())) {
         return;
@@ -852,8 +803,8 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
 
 void AnnotationDocument::finishItem()
 {
-    const auto &currentItem = d->history.currentItem();
-    bool isSelected = d->selectedItemWrapper->d->selectedItem == currentItem;
+    const auto currentItem = d->history.pendingItem();
+    const bool isSelected = d->selectedItemWrapper->d->selectedItem.lock() == currentItem;
     const auto &item = isSelected ? d->tempItem : currentItem;
     if (!d->tool->isCreationTool() || !item || !Traits::canBeVisible(item->traits())) {
         return;
@@ -862,9 +813,21 @@ void AnnotationDocument::finishItem()
     Traits::initOptTuple(item->traits());
     if (isSelected) {
         *currentItem = *item;
-        d->selectedItemWrapper->d->reset();
-        d->selectedItemWrapper->d->setSelectedItem(currentItem);
-        Q_EMIT selectedItemWrapperChanged(); // re-evaluate qml bindings
+    }
+    const bool wasModified = d->history.isModified();
+    const auto result = d->history.finishPendingLayer();
+    if (!result.undoListChanged) {
+        return;
+    }
+    d->selectedItemWrapper->d->reset();
+    d->selectedItemWrapper->d->setSelectedItem(currentItem);
+    Q_EMIT selectedItemWrapperChanged();
+    Q_EMIT undoStackDepthChanged();
+    if (result.redoListChanged) {
+        Q_EMIT redoStackDepthChanged();
+    }
+    if (wasModified != d->history.isModified()) {
+        Q_EMIT modifiedChanged();
     }
 }
 
@@ -880,17 +843,88 @@ void AnnotationDocument::deselectItem()
 
 void AnnotationDocument::deleteSelectedItem()
 {
-    auto selectedItem = d->selectedItemWrapper->d->selectedItem.lock();
+    const auto selectedItem = d->selectedItemWrapper->d->selectedItem.lock();
     if (!selectedItem) {
         return;
     }
-
-    auto newItem = std::make_shared<HistoryItem>();
-    HistoryItem::setItemRelations(selectedItem, newItem);
-    std::get<Traits::Meta::Delete::Opt>(newItem->traits()).emplace();
-    d->addItem(newItem);
-    deselectItem();
+    const bool wasModified = d->history.isModified();
+    const auto result = d->history.removeLayer(selectedItem->id);
+    if (!result.undoListChanged) {
+        return;
+    }
     d->setRepaintRegion(selectedItem->renderRect());
+    deselectItem();
+    Q_EMIT undoStackDepthChanged();
+    if (result.redoListChanged) {
+        Q_EMIT redoStackDepthChanged();
+    }
+    if (wasModified != d->history.isModified()) {
+        Q_EMIT modifiedChanged();
+    }
+}
+
+QList<LayerId> AnnotationDocument::itemsAt(const QRectF &rect) const
+{
+    QList<LayerId> precise;
+    QList<LayerId> forgiving;
+    QPainterPath target(rect.topLeft());
+    if (!rect.isNull()) {
+        target.addEllipse(rect);
+    }
+
+    const auto selectedId = selectedLayerId();
+    const auto &layers = d->history.layerStore().layers();
+    for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
+        const auto &layer = *it;
+        const auto rendered =
+            layer && layer->id == selectedId && d->tempItem ? HistoryItem::const_shared_ptr(d->tempItem) : HistoryItem::const_shared_ptr(layer);
+        if (!rendered || !rendered->visibleTraits()) {
+            continue;
+        }
+        const auto &interactive = std::get<Traits::Interactive::Opt>(rendered->traits());
+        if (!interactive) {
+            continue;
+        }
+        if (interactive->path.contains(rect.center())) {
+            precise.append(rendered->id);
+        } else if (!rect.isNull() && interactive->path.intersects(target)) {
+            forgiving.append(rendered->id);
+        }
+    }
+    return precise.empty() ? forgiving : precise;
+}
+
+LayerId AnnotationDocument::selectedLayerId() const
+{
+    const auto selected = d->selectedItemWrapper->d->selectedItem.lock();
+    return selected ? selected->id : LayerId{};
+}
+
+void AnnotationDocument::selectLayer(LayerId id)
+{
+    d->selectedItemWrapper->d->setSelectedItem(d->history.layerStore().find(id));
+}
+
+void AnnotationDocument::bringForward(LayerId id)
+{
+    const auto index = d->history.layerStore().indexOf(id);
+    d->reorderLayer(id, index + 1);
+}
+
+void AnnotationDocument::sendBackward(LayerId id)
+{
+    const auto index = d->history.layerStore().indexOf(id);
+    d->reorderLayer(id, index - 1);
+}
+
+void AnnotationDocument::bringToFront(LayerId id)
+{
+    d->reorderLayer(id, d->history.layerStore().size() - 1);
+}
+
+void AnnotationDocument::sendToBack(LayerId id)
+{
+    d->reorderLayer(id, 0);
 }
 
 void AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item)
@@ -900,6 +934,22 @@ void AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item)
     if (result.undoListChanged) {
         Q_EMIT q->undoStackDepthChanged();
     }
+    if (result.redoListChanged) {
+        Q_EMIT q->redoStackDepthChanged();
+    }
+    if (wasModified != history.isModified()) {
+        Q_EMIT q->modifiedChanged();
+    }
+}
+void AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
+{
+    const bool wasModified = history.isModified();
+    const auto result = history.reorderLayer(id, index);
+    if (!result.undoListChanged) {
+        return;
+    }
+    setRepaintRegion(AnnotationDocument::RepaintType::Annotations);
+    Q_EMIT q->undoStackDepthChanged();
     if (result.redoListChanged) {
         Q_EMIT q->redoStackDepthChanged();
     }
@@ -960,7 +1010,7 @@ SelectedItemWrapper::~SelectedItemWrapper() = default;
 
 void SelectedItemWrapperPrivate::setSelectedItem(const HistoryItem::const_shared_ptr &historyItem)
 {
-    if (selectedItem == historyItem //
+    if (selectedItem.lock() == historyItem //
         || (historyItem && !Traits::canBeVisible(historyItem->traits()))) {
         return;
     }
@@ -970,25 +1020,25 @@ void SelectedItemWrapperPrivate::setSelectedItem(const HistoryItem::const_shared
         auto &temp = document->d->tempItem;
         temp = std::make_shared<HistoryItem>(*historyItem);
         options.setFlag(AnnotationTool::StrokeOption, //
-                          std::get<Traits::Stroke::Opt>(temp->traits()).has_value());
+                        std::get<Traits::Stroke::Opt>(temp->traits()).has_value());
 
         auto &fill = std::get<Traits::Fill::Opt>(temp->traits());
         options.setFlag(AnnotationTool::FillOption, //
-                          fill.has_value() && fill->index() == Traits::Fill::Brush);
+                        fill.has_value() && fill->index() == Traits::Fill::Brush);
         options.setFlag(AnnotationTool::StrengthOption, //
-                          fill.has_value()
-                              && (fill->index() == Traits::Fill::Blur //
-                                  || fill->index() == Traits::Fill::Pixelate));
+                        fill.has_value()
+                            && (fill->index() == Traits::Fill::Blur //
+                                || fill->index() == Traits::Fill::Pixelate));
 
         auto &text = std::get<Traits::Text::Opt>(temp->traits());
         options.setFlag(AnnotationTool::FontOption, text.has_value());
         options.setFlag(AnnotationTool::TextOption, //
-                          text && text->index() == Traits::Text::String);
+                        text && text->index() == Traits::Text::String);
         options.setFlag(AnnotationTool::NumberOption, //
-                          text && text->index() == Traits::Text::Number);
+                        text && text->index() == Traits::Text::Number);
 
         options.setFlag(AnnotationTool::ShadowOption, //
-                          std::get<Traits::Shadow::Opt>(temp->traits()).has_value());
+                        std::get<Traits::Shadow::Opt>(temp->traits()).has_value());
         transform = {};
     } else {
         reset();
@@ -1040,6 +1090,28 @@ bool SelectedItemWrapper::commitChanges()
         return false;
     }
 
+    const auto pendingItem = d->document->d->history.pendingItem();
+    if (selectedItem == pendingItem) {
+        const bool wasModified = d->document->isModified();
+        d->document->d->setRepaintRegion(selectedItem->renderRect());
+        *pendingItem = *temp;
+        d->document->d->setRepaintRegion(pendingItem->renderRect());
+        const auto result = d->document->d->history.finishPendingLayer();
+        if (!result.undoListChanged) {
+            return false;
+        }
+        d->reset();
+        d->setSelectedItem(pendingItem);
+        Q_EMIT d->document->undoStackDepthChanged();
+        if (result.redoListChanged) {
+            Q_EMIT d->document->redoStackDepthChanged();
+        }
+        if (wasModified != d->document->isModified()) {
+            Q_EMIT d->document->modifiedChanged();
+        }
+        return true;
+    }
+
     if (!selectedItem->isValid() && selectedItem == d->document->d->history.currentItem()) {
         auto wasModified = d->document->isModified();
         auto result = d->document->d->history.pop();
@@ -1049,11 +1121,9 @@ bool SelectedItemWrapper::commitChanges()
         if (!wasModified) {
             Q_EMIT d->document->modifiedChanged();
         }
-    } else {
-        HistoryItem::setItemRelations(selectedItem, temp);
     }
     d->document->d->addItem(temp);
-    d->setSelectedItem(temp);
+    d->setSelectedItem(d->document->d->history.layerStore().find(temp->id));
     return true;
 }
 

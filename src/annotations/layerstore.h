@@ -1,0 +1,111 @@
+/* SPDX-FileCopyrightText: 2026 Alexandra Shayna Kömmerling
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+
+#pragma once
+
+#include "kollage_export.h"
+#include "traits.h"
+
+#include <QList>
+#include <QtTypes>
+#include <memory>
+#include <optional>
+#include <variant>
+using LayerId = quint64;
+
+enum class LayerKind {
+    Freehand,
+    Highlighter,
+    Line,
+    Arrow,
+    Rectangle,
+    Ellipse,
+    Blur,
+    Pixelate,
+    Text,
+    Number,
+    Image,
+    Raster,
+};
+
+struct KOLLAGE_EXPORT LayerRecord {
+    using shared_ptr = std::shared_ptr<LayerRecord>;
+    using const_shared_ptr = std::shared_ptr<const LayerRecord>;
+    using weak_ptr = std::weak_ptr<LayerRecord>;
+    using const_weak_ptr = std::weak_ptr<const LayerRecord>;
+
+    LayerId id = 0;
+    LayerKind kind = LayerKind::Rectangle;
+    Traits::OptTuple m_traits;
+
+    bool operator==(const LayerRecord &other) const = default;
+    const Traits::OptTuple &traits() const;
+    Traits::OptTuple &traits();
+    bool isValid() const;
+    bool visibleTraits() const;
+    QRectF renderRect() const;
+};
+
+class KOLLAGE_EXPORT LayerStore
+{
+public:
+    using List = QList<LayerRecord::shared_ptr>;
+
+    const List &layers() const;
+    qsizetype size() const;
+    bool empty() const;
+    qsizetype indexOf(LayerId id) const;
+    LayerRecord::shared_ptr find(LayerId id) const;
+
+    bool insert(qsizetype index, const LayerRecord::shared_ptr &layer);
+    LayerRecord::shared_ptr remove(LayerId id, qsizetype *index = nullptr);
+    bool update(const LayerRecord &layer);
+    bool reorder(LayerId id, qsizetype index);
+    void clear();
+
+private:
+    List m_layers;
+};
+
+struct InsertLayer {
+    LayerRecord after;
+    qsizetype index = -1;
+};
+
+struct RemoveLayer {
+    LayerRecord before;
+    qsizetype index = -1;
+};
+
+struct UpdateLayer {
+    LayerRecord before;
+    LayerRecord after;
+    qsizetype index = -1;
+};
+
+struct ReorderLayer {
+    LayerId id = 0;
+    qsizetype beforeIndex = -1;
+    qsizetype afterIndex = -1;
+};
+
+struct CanvasState {
+    QRectF rect;
+    QColor background = Qt::transparent;
+    qreal dpr = 1;
+
+    bool operator==(const CanvasState &other) const = default;
+};
+
+struct ResizeCanvas {
+    CanvasState before;
+    CanvasState after;
+};
+
+using HistoryDelta = std::variant<InsertLayer, RemoveLayer, UpdateLayer, ReorderLayer, ResizeCanvas>;
+
+struct HistoryTransaction {
+    QList<HistoryDelta> deltas;
+    LayerRecord::shared_ptr item;
+};
