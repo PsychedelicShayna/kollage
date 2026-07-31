@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QQuickWindow>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -29,6 +30,8 @@ private Q_SLOTS:
     void canvasGrowthIsAtomicAndPixelAligned();
     void multiSelectionIsAtomicAndRestored();
     void contiguousMergeIsPixelExactAndUndoable();
+    void layerModelTracksSelectionAndReorder();
+    void autoJoinPreservesTargetAndUndoGranularity();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -531,6 +534,84 @@ void AnnotationModelTest::contiguousMergeIsPixelExactAndUndoable()
     backdropDependent.selectItems({0, 0, 30, 30});
     QVERIFY(!backdropDependent.canMergeSelection());
     QCOMPARE(backdropDependent.mergeSelectionError(), QStringLiteral("Merge requires contiguous layers without backdrop-dependent effects."));
+}
+
+void AnnotationModelTest::layerModelTracksSelectionAndReorder()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto bottom = drawRectangle(document, {2, 2, 12, 12}, Qt::red);
+    const auto top = drawRectangle(document, {6, 6, 12, 12}, Qt::blue);
+    auto *model = document.layerModel();
+
+    QCOMPARE(model->rowCount(), 2);
+    QCOMPARE(model->data(model->index(0), LayerModel::LayerIdRole).toULongLong(), top);
+    QCOMPARE(model->data(model->index(0), LayerModel::LabelRole).toString(), QStringLiteral("Rectangle"));
+    QCOMPARE(model->data(model->index(0), LayerModel::ZIndexRole).toLongLong(), 1);
+    document.selectLayer(bottom);
+    QVERIFY(model->data(model->index(1), LayerModel::SelectedRole).toBool());
+    QVERIFY(model->data(model->index(1), LayerModel::PrimaryRole).toBool());
+
+    QVERIFY(document.moveLayer(bottom, 1));
+    QCOMPARE(model->data(model->index(0), LayerModel::LayerIdRole).toULongLong(), bottom);
+    QVERIFY(!document.moveLayer(bottom, 1));
+    document.undo();
+    QCOMPARE(model->data(model->index(0), LayerModel::LayerIdRole).toULongLong(), top);
+
+    const auto raster = document.createRasterLayer();
+    QVERIFY(raster);
+    QCOMPARE(model->rowCount(), 3);
+    QCOMPARE(model->data(model->index(0), LayerModel::LayerIdRole).toULongLong(), raster);
+    QCOMPARE(model->data(model->index(0), LayerModel::LabelRole).toString(), QStringLiteral("Raster"));
+    QVERIFY(model->data(model->index(0), LayerModel::SelectedRole).toBool());
+    document.deleteSelectedItem();
+    QCOMPARE(model->rowCount(), 2);
+    document.undo();
+    QCOMPARE(model->rowCount(), 3);
+    QCOMPARE(document.primaryLayerId(), raster);
+}
+
+void AnnotationModelTest::autoJoinPreservesTargetAndUndoGranularity()
+{
+    AnnotationDocument document;
+    QImage base(40, 40, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto target = drawRectangle(document, {2, 2, 20, 20}, Qt::red);
+    const auto depthBefore = document.undoStackDepth();
+    document.setAutoJoinEnabled(true);
+    drawRectangle(document, {8, 8, 20, 20}, Qt::green);
+
+    QCOMPARE(document.layerModel()->rowCount(), 1);
+    QCOMPARE(document.primaryLayerId(), target);
+    QCOMPARE(document.undoStackDepth(), depthBefore + 1);
+    QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::green));
+    QCOMPARE(document.layerModel()->data(document.layerModel()->index(0), LayerModel::LabelRole).toString(), QStringLiteral("Raster"));
+
+    document.undo();
+    QCOMPARE(document.layerModel()->rowCount(), 1);
+    QCOMPARE(document.primaryLayerId(), target);
+    QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::red));
+    document.redo();
+    QCOMPARE(document.layerModel()->rowCount(), 1);
+    QCOMPARE(document.primaryLayerId(), target);
+    QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::green));
+
+    AnnotationDocument disabled;
+    disabled.setBaseImage(base);
+    drawRectangle(disabled, {2, 2, 10, 10}, Qt::red);
+    drawRectangle(disabled, {12, 12, 10, 10}, Qt::blue);
+    QCOMPARE(disabled.layerModel()->rowCount(), 2);
+
+    AnnotationDocument rejected;
+    rejected.setBaseImage(base);
+    rejected.setAutoJoinEnabled(true);
+    QSignalSpy rejectionSpy(&rejected, &AnnotationDocument::autoJoinRejected);
+    drawRectangle(rejected, {2, 2, 10, 10}, Qt::red);
+    QCOMPARE(rejectionSpy.count(), 1);
+    QCOMPARE(rejected.layerModel()->rowCount(), 1);
 }
 
 void AnnotationModelTest::canvasGrowthIsAtomicAndPixelAligned()

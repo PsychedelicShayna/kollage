@@ -3,6 +3,43 @@
  */
 
 #include "layerstore.h"
+#include "annotationdocument_p.h"
+
+#include <utility>
+
+namespace
+{
+QString layerLabel(LayerKind kind)
+{
+    switch (kind) {
+    case LayerKind::Freehand:
+        return QStringLiteral("Freehand");
+    case LayerKind::Highlighter:
+        return QStringLiteral("Highlighter");
+    case LayerKind::Line:
+        return QStringLiteral("Line");
+    case LayerKind::Arrow:
+        return QStringLiteral("Arrow");
+    case LayerKind::Rectangle:
+        return QStringLiteral("Rectangle");
+    case LayerKind::Ellipse:
+        return QStringLiteral("Ellipse");
+    case LayerKind::Blur:
+        return QStringLiteral("Blur");
+    case LayerKind::Pixelate:
+        return QStringLiteral("Pixelate");
+    case LayerKind::Text:
+        return QStringLiteral("Text");
+    case LayerKind::Number:
+        return QStringLiteral("Number");
+    case LayerKind::Image:
+        return QStringLiteral("Image");
+    case LayerKind::Raster:
+        return QStringLiteral("Raster");
+    }
+    return {};
+}
+}
 
 const Traits::OptTuple &LayerRecord::traits() const
 {
@@ -110,4 +147,65 @@ bool LayerStore::reorder(LayerId id, qsizetype index)
 void LayerStore::clear()
 {
     m_layers.clear();
+}
+
+LayerModel::LayerModel(AnnotationDocument *document)
+    : QAbstractListModel(document)
+    , m_document(document)
+{
+    connect(document, &AnnotationDocument::undoStackDepthChanged, this, [this] {
+        beginResetModel();
+        endResetModel();
+    });
+    connect(document, &AnnotationDocument::selectionChanged, this, [this] {
+        if (rowCount() > 0) {
+            Q_EMIT dataChanged(index(0), index(rowCount() - 1), {SelectedRole, PrimaryRole});
+        }
+    });
+}
+
+int LayerModel::rowCount(const QModelIndex &parent) const
+{
+    return parent.isValid() ? 0 : m_document->d->history.layerStore().size();
+}
+
+QVariant LayerModel::data(const QModelIndex &index, int role) const
+{
+    const auto &store = m_document->d->history.layerStore();
+    if (!index.isValid() || index.row() < 0 || index.row() >= store.size()) {
+        return {};
+    }
+    const auto zIndex = store.size() - index.row() - 1;
+    const auto layer = store.layers().at(zIndex);
+    if (!layer) {
+        return {};
+    }
+    switch (role) {
+    case LayerIdRole:
+        return QVariant::fromValue<qulonglong>(layer->id);
+    case KindRole:
+        return static_cast<int>(layer->kind);
+    case LabelRole:
+        return layerLabel(layer->kind);
+    case ZIndexRole:
+        return zIndex;
+    case SelectedRole:
+        return m_document->d->selectedIds.contains(layer->id);
+    case PrimaryRole:
+        return m_document->d->primaryId == layer->id;
+    default:
+        return {};
+    }
+}
+
+QHash<int, QByteArray> LayerModel::roleNames() const
+{
+    return {
+        {LayerIdRole, "layerId"},
+        {KindRole, "kind"},
+        {LabelRole, "label"},
+        {ZIndexRole, "zIndex"},
+        {SelectedRole, "selected"},
+        {PrimaryRole, "primary"},
+    };
 }
