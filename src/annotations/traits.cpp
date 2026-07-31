@@ -25,6 +25,10 @@ bool Traits::Visual::isValid() const
 {
     return !rect.isEmpty();
 }
+bool Traits::Image::isValid() const
+{
+    return !pixels.isNull();
+}
 bool Traits::Stroke::isValid() const
 {
     return !path.isEmpty();
@@ -506,6 +510,9 @@ bool Traits::isValidTraitOpt(const Traits::OptTuple &traits, bool isNullValid)
     // Traits that depend on geometry
     auto &geometry = std::get<Traits::Geometry::Opt>(traits);
     const bool validGeometry = geometry && geometry->isValid();
+    if constexpr (std::same_as<T, Image>) {
+        return validGeometry && trait.isValid();
+    }
     if constexpr (std::same_as<T, Stroke>) {
         return validGeometry && trait.isValid();
     }
@@ -526,16 +533,17 @@ bool Traits::isValidTraitOpt(const Traits::OptTuple &traits, bool isNullValid)
     const bool validStroke = stroke && stroke->isValid();
     const bool validFill = fill && fill->isValid();
     const bool validText = text && text->isValid();
+    const bool validImage = std::get<Image::Opt>(traits).has_value() && std::get<Image::Opt>(traits)->isValid();
     if constexpr (std::same_as<T, Highlight>) {
-        return validGeometry && (validStroke || validFill || validText) //
+        return validGeometry && (validImage || validStroke || validFill || validText) //
             && trait.isValid();
     }
     if constexpr (std::same_as<T, Arrow>) {
-        return validGeometry && (validStroke || validFill || validText) //
+        return validGeometry && (validImage || validStroke || validFill || validText) //
             && trait.isValid();
     }
     if constexpr (std::same_as<T, Shadow>) {
-        return validGeometry && (validStroke || validFill || validText) //
+        return validGeometry && (validImage || validStroke || validFill || validText) //
             && trait.isValid();
     }
     return false;
@@ -549,14 +557,15 @@ bool isValidHelper(const Traits::OptTuple &traits)
 
 bool Traits::isValid(const OptTuple &traits)
 {
-    return isValidHelper<Geometry, Interactive, Visual, Stroke, Fill, Highlight, Arrow, Text, Shadow, Meta::Delete, Meta::Crop, Meta::Transform>(traits);
+    return isValidHelper<Geometry, Interactive, Visual, Image, Stroke, Fill, Highlight, Arrow, Text, Shadow, Meta::Delete, Meta::Crop, Meta::Transform>(traits);
 }
 
 bool Traits::isVisible(const OptTuple &traits)
 {
     return Traits::isValidTraitOpt<Visual>(traits, false) //
         && Traits::isValidTraitOpt<Geometry>(traits, false) //
-        && (Traits::isValidTraitOpt<Stroke>(traits, false) //
+        && (Traits::isValidTraitOpt<Image>(traits, false) //
+            || Traits::isValidTraitOpt<Stroke>(traits, false) //
             || Traits::isValidTraitOpt<Fill>(traits, false) //
             || Traits::isValidTraitOpt<Text>(traits, false));
 }
@@ -565,7 +574,8 @@ bool Traits::canBeVisible(const OptTuple &traits)
 {
     return std::get<Visual::Opt>(traits) //
         && std::get<Geometry::Opt>(traits) //
-        && (std::get<Stroke::Opt>(traits) //
+        && (std::get<Image::Opt>(traits) //
+            || std::get<Stroke::Opt>(traits) //
             || std::get<Fill::Opt>(traits) //
             || std::get<Text::Opt>(traits));
 }

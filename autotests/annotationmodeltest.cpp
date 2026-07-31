@@ -4,9 +4,12 @@
 #include "../src/annotations/annotationdocument.h"
 #include "../src/annotations/annotationviewport.h"
 #include "../src/annotations/history.h"
+#include "../src/annotations/utils.h"
 
+#include <QFile>
 #include <QGuiApplication>
 #include <QQuickWindow>
+#include <QTemporaryDir>
 #include <QTest>
 
 class AnnotationModelTest : public QObject
@@ -22,6 +25,7 @@ private Q_SLOTS:
     void effectsSampleLowerLayers();
     void middleDragIsTransientSelect();
     void controlWheelCyclesOverlapStacks();
+    void imageLayersRenderAndTransform();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -305,6 +309,69 @@ void AnnotationModelTest::controlWheelCyclesOverlapStacks()
     QCOMPARE(viewport.overlapCycleTotal(), 2);
     sendControlWheel(viewport, {42, 10}, -120);
     QCOMPARE(document.selectedLayerId(), rightBottom);
+}
+
+void AnnotationModelTest::imageLayersRenderAndTransform()
+{
+    AnnotationDocument document;
+    QImage base(40, 40, QImage::Format_ARGB32_Premultiplied);
+    base.setDevicePixelRatio(2);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+
+    QCOMPARE(document.insertImage({}, {2, 2, 4, 2}), LayerId{});
+    QCOMPARE(document.undoStackDepth(), 0);
+
+    QImage source(4, 2, QImage::Format_ARGB32_Premultiplied);
+    source.setDevicePixelRatio(2);
+    for (int y = 0; y < source.height(); ++y) {
+        for (int x = 0; x < source.width(); ++x) {
+            source.setPixelColor(x, y, x < 2 ? Qt::red : Qt::blue);
+        }
+    }
+    QTemporaryDir sourceDirectory;
+    QVERIFY(sourceDirectory.isValid());
+    const QString sourcePath = sourceDirectory.filePath(QStringLiteral("source.png"));
+    QVERIFY(source.save(sourcePath));
+    QImage fileImage(sourcePath);
+    QVERIFY(!fileImage.isNull());
+    QVERIFY(QFile::remove(sourcePath));
+    const LayerId imageId = document.insertImage(fileImage, {2, 2, 4, 2});
+    QVERIFY(imageId);
+    QCOMPARE(document.undoStackDepth(), 1);
+    QCOMPARE(document.selectedLayerId(), imageId);
+    QVERIFY(document.selectedItemWrapper()->isImage());
+    QCOMPARE(document.tool()->type(), AnnotationTool::SelectTool);
+
+    source.fill(Qt::green);
+    auto rendered = document.renderToImage();
+    QCOMPARE(rendered.devicePixelRatio(), 2.0);
+    QCOMPARE(rendered.pixelColor(5, 5), QColor(Qt::red));
+    QCOMPARE(rendered.pixelColor(11, 5), QColor(Qt::blue));
+
+    auto resize = Utils::handleResizeProperties(4, 0, Qt::RightEdge, &document, true);
+    document.selectedItemWrapper()->applyTransform(resize.value(QStringLiteral("matrix")).value<QMatrix4x4>());
+    resize = Utils::handleResizeProperties(2, 0, resize.value(QStringLiteral("edges")).toInt(), &document, true);
+    document.selectedItemWrapper()->applyTransform(resize.value(QStringLiteral("matrix")).value<QMatrix4x4>());
+    const auto resizedBounds = document.selectedItemWrapper()->geometryPath().boundingRect();
+    QCOMPARE(resizedBounds.width() / resizedBounds.height(), 2.0);
+    QVERIFY(document.selectedItemWrapper()->commitChanges());
+    QCOMPARE(document.undoStackDepth(), 2);
+    document.undo();
+    QCOMPARE(document.selectedItemWrapper()->geometryPath().boundingRect(), QRectF(2, 2, 4, 2));
+
+    QMatrix4x4 translation;
+    translation.translate(4, 2);
+    document.selectedItemWrapper()->applyTransform(translation);
+    QVERIFY(document.selectedItemWrapper()->commitChanges());
+    QCOMPARE(document.undoStackDepth(), 2);
+    rendered = document.renderToImage();
+    QCOMPARE(rendered.pixelColor(5, 5), QColor(Qt::transparent));
+    QCOMPARE(rendered.pixelColor(13, 9), QColor(Qt::red));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(5, 5), QColor(Qt::red));
+    document.redo();
+    QCOMPARE(document.renderToImage().pixelColor(13, 9), QColor(Qt::red));
 }
 
 int main(int argc, char **argv)

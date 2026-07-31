@@ -56,33 +56,69 @@ public:
 
 // Default value macros
 
-#define DEFAULT_STROKE_WIDTH(ToolName) case ToolName##Tool: { return AnnotationConfig::default##ToolName##StrokeWidthValue(); }
+#define DEFAULT_STROKE_WIDTH(ToolName)                                                                                                                         \
+    case ToolName##Tool: {                                                                                                                                     \
+        return AnnotationConfig::default##ToolName##StrokeWidthValue();                                                                                        \
+    }
 
-#define DEFAULT_STROKE_COLOR(ToolName) case ToolName##Tool: { return AnnotationConfig::default##ToolName##StrokeColorValue(); }
+#define DEFAULT_STROKE_COLOR(ToolName)                                                                                                                         \
+    case ToolName##Tool: {                                                                                                                                     \
+        return AnnotationConfig::default##ToolName##StrokeColorValue();                                                                                        \
+    }
 
-#define DEFAULT_FILL_COLOR(ToolName) case ToolName##Tool: { return AnnotationConfig::default##ToolName##FillColorValue(); }
+#define DEFAULT_FILL_COLOR(ToolName)                                                                                                                           \
+    case ToolName##Tool: {                                                                                                                                     \
+        return AnnotationConfig::default##ToolName##FillColorValue();                                                                                          \
+    }
 
-#define DEFAULT_FONT(ToolName) case ToolName##Tool: { return AnnotationConfig::default##ToolName##FontValue(); }
+#define DEFAULT_FONT(ToolName)                                                                                                                                 \
+    case ToolName##Tool: {                                                                                                                                     \
+        return AnnotationConfig::default##ToolName##FontValue();                                                                                               \
+    }
 
-#define DEFAULT_FONT_COLOR(ToolName) case ToolName##Tool: { return AnnotationConfig::default##ToolName##FontColorValue(); }
+#define DEFAULT_FONT_COLOR(ToolName)                                                                                                                           \
+    case ToolName##Tool: {                                                                                                                                     \
+        return AnnotationConfig::default##ToolName##FontColorValue();                                                                                          \
+    }
 
-#define DEFAULT_SHADOW(ToolName) case ToolName##Tool: { return AnnotationConfig::default##ToolName##ShadowValue(); }
+#define DEFAULT_SHADOW(ToolName)                                                                                                                               \
+    case ToolName##Tool: {                                                                                                                                     \
+        return AnnotationConfig::default##ToolName##ShadowValue();                                                                                             \
+    }
 
 // No getter macros because there's no way to lowercase the ToolName arg
 
 // Setter macros
 
-#define SET_STROKE_WIDTH(ToolName) case ToolName##Tool: { AnnotationConfig::set##ToolName##StrokeWidth(width); } break;
+#define SET_STROKE_WIDTH(ToolName)                                                                                                                             \
+    case ToolName##Tool: {                                                                                                                                     \
+        AnnotationConfig::set##ToolName##StrokeWidth(width);                                                                                                   \
+    } break;
 
-#define SET_STROKE_COLOR(ToolName) case ToolName##Tool: { AnnotationConfig::set##ToolName##StrokeColor(color); } break;
+#define SET_STROKE_COLOR(ToolName)                                                                                                                             \
+    case ToolName##Tool: {                                                                                                                                     \
+        AnnotationConfig::set##ToolName##StrokeColor(color);                                                                                                   \
+    } break;
 
-#define SET_FILL_COLOR(ToolName) case ToolName##Tool: { AnnotationConfig::set##ToolName##FillColor(color); } break;
+#define SET_FILL_COLOR(ToolName)                                                                                                                               \
+    case ToolName##Tool: {                                                                                                                                     \
+        AnnotationConfig::set##ToolName##FillColor(color);                                                                                                     \
+    } break;
 
-#define SET_FONT(ToolName) case ToolName##Tool: { AnnotationConfig::set##ToolName##Font(font); } break;
+#define SET_FONT(ToolName)                                                                                                                                     \
+    case ToolName##Tool: {                                                                                                                                     \
+        AnnotationConfig::set##ToolName##Font(font);                                                                                                           \
+    } break;
 
-#define SET_FONT_COLOR(ToolName) case ToolName##Tool: { AnnotationConfig::set##ToolName##FontColor(color); } break;
+#define SET_FONT_COLOR(ToolName)                                                                                                                               \
+    case ToolName##Tool: {                                                                                                                                     \
+        AnnotationConfig::set##ToolName##FontColor(color);                                                                                                     \
+    } break;
 
-#define SET_SHADOW(ToolName) case ToolName##Tool: { AnnotationConfig::set##ToolName##Shadow(shadow); } break;
+#define SET_SHADOW(ToolName)                                                                                                                                   \
+    case ToolName##Tool: {                                                                                                                                     \
+        AnnotationConfig::set##ToolName##Shadow(shadow);                                                                                                       \
+    } break;
 
 // clang-format on
 
@@ -191,7 +227,7 @@ bool AnnotationTool::isMetaTool() const
 
 bool AnnotationTool::isCreationTool() const
 {
-    return d->type > SelectTool && d->type < NTools;
+    return d->type > SelectTool && d->type < ImageTool;
 }
 
 AnnotationTool::Options AnnotationTool::options() const
@@ -223,6 +259,8 @@ constexpr AnnotationTool::Options AnnotationToolPrivate::optionsForType(Annotati
         return {FontOption, TextOption, ShadowOption, TranslateOption};
     case NumberTool:
         return {FillOption, ShadowOption, FontOption, NumberOption, TranslateOption};
+    case ImageTool:
+        return TransformOption;
     default:
         return NoOptions;
     }

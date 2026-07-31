@@ -359,6 +359,22 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         }
 
         const auto &geometry = std::get<Traits::Geometry::Opt>(rendered->traits());
+        if (const auto &image = std::get<Traits::Image::Opt>(rendered->traits())) {
+            auto target = geometry->path.toFillPolygon();
+            if (target.size() == 5 && target.front() == target.back()) {
+                target.removeLast();
+            }
+            const QRectF sourceRect{{}, image->pixels.deviceIndependentSize()};
+            const QPolygonF source{{sourceRect.topLeft(), sourceRect.topRight(), sourceRect.bottomRight(), sourceRect.bottomLeft()}};
+            QTransform mapping;
+            if (target.size() == 4 && QTransform::quadToQuad(source, target, mapping)) {
+                painter->save();
+                painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+                painter->setTransform(mapping, true);
+                painter->drawImage(sourceRect, image->pixels, image->pixels.rect());
+                painter->restore();
+            }
+        }
         if (auto &fillOpt = std::get<Traits::Fill::Opt>(rendered->traits())) {
             auto &fill = fillOpt.value();
             switch (fill.index()) {
@@ -444,6 +460,29 @@ QImage AnnotationDocument::renderToImage() const
 bool AnnotationDocument::saveImage(const QString &path) const
 {
     return renderToImage().save(path);
+}
+
+LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targetRect)
+{
+    if (image.isNull() || targetRect.isEmpty()) {
+        return {};
+    }
+
+    d->selectedItemWrapper->commitChanges();
+    auto item = std::make_shared<HistoryItem>();
+    item->kind = LayerKind::Image;
+    QPainterPath path;
+    path.addRect(targetRect);
+    std::get<Traits::Geometry::Opt>(item->traits()).emplace(path);
+    std::get<Traits::Interactive::Opt>(item->traits()).emplace();
+    std::get<Traits::Visual::Opt>(item->traits()).emplace();
+    std::get<Traits::Image::Opt>(item->traits()).emplace(image);
+    Traits::initOptTuple(item->traits());
+    d->addItem(item);
+    d->setRepaintRegion(item->renderRect());
+    d->selectedItemWrapper->d->setSelectedItem(d->history.layerStore().find(item->id));
+    d->tool->setType(AnnotationTool::SelectTool);
+    return item->id;
 }
 
 QImage AnnotationDocumentPrivate::rangeImage(qsizetype endLayer) const
@@ -1061,12 +1100,8 @@ void SelectedItemWrapper::applyTransform(const QMatrix4x4 &matrix)
         Traits::transformTraits(appliedTransform, temp->traits());
     } else {
         auto &path = std::get<Traits::Geometry::Opt>(temp->traits())->path;
-        // origin for transformation
         const auto [ox, oy] = path.boundingRect().center();
-        // Eliminate unintentional translation.
-        // It's unintuitive, but this applies the translation without scaling/shearing it.
         appliedTransform *= QTransform::fromTranslate(ox, oy);
-        // This does a scaled/sheared translation.
         appliedTransform.translate(-ox, -oy);
         path = appliedTransform.map(path);
         Traits::reInitTraits(temp->traits());
@@ -1154,6 +1189,11 @@ bool SelectedItemWrapperPrivate::reset()
 bool SelectedItemWrapper::hasSelection() const
 {
     return !d->selectedItem.expired() && d->document->d->tempItem;
+}
+
+bool SelectedItemWrapper::isImage() const
+{
+    return d->document->d->tempItem && d->document->d->tempItem->kind == LayerKind::Image;
 }
 
 AnnotationTool::Options SelectedItemWrapper::options() const

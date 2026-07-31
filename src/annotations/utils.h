@@ -278,7 +278,8 @@ public:
      *
      * The \a document should be the AnnotationDocument with the item being transformed.
      */
-    Q_INVOKABLE static inline QVariantMap handleResizeProperties(qreal dx, qreal dy, int edges, AnnotationDocument *document)
+    Q_INVOKABLE static inline QVariantMap
+    handleResizeProperties(qreal dx, qreal dy, int edges, AnnotationDocument *document, bool preserveAspectRatio = false, bool centerResize = false)
     {
         Q_ASSERT(document != nullptr);
         // The document can be rotated
@@ -341,6 +342,22 @@ public:
         }
         if (!std::isfinite(yScale) || yScale == 0) {
             yScale = 1;
+        }
+        if (preserveAspectRatio) {
+            if (xScale == 1) {
+                xScale = yScale;
+            } else if (yScale == 1 || std::abs(xScale - 1) >= std::abs(yScale - 1)) {
+                yScale = xScale;
+            } else {
+                xScale = yScale;
+            }
+            delta.rx() = leftEdge ? (pathSize.width() - pathSize.width() * xScale) / 2 : rightEdge ? -(pathSize.width() - pathSize.width() * xScale) / 2 : 0;
+            delta.ry() = topEdge ? (pathSize.height() - pathSize.height() * yScale) / 2
+                : bottomEdge     ? -(pathSize.height() - pathSize.height() * yScale) / 2
+                                 : 0;
+        }
+        if (centerResize) {
+            delta = {};
         }
         // The matrix to be sent as an argument.
         QMatrix4x4 matrix;

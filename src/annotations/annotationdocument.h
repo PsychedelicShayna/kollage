@@ -215,6 +215,8 @@ public:
      */
     Q_INVOKABLE bool saveImage(const QString &path) const;
 
+    LayerId insertImage(const QImage &image, const QRectF &targetRect);
+
     // True when there is an item at the end of the undo stack and it is invalid.
     bool isCurrentItemValid() const;
 
@@ -283,6 +285,7 @@ class KOLLAGE_EXPORT SelectedItemWrapper : public QObject
     QML_UNCREATABLE("Created by AnnotationDocument")
 
     Q_PROPERTY(bool hasSelection READ hasSelection CONSTANT)
+    Q_PROPERTY(bool image READ isImage CONSTANT)
     Q_PROPERTY(AnnotationTool::Options options READ options CONSTANT)
     Q_PROPERTY(int strokeWidth READ strokeWidth WRITE setStrokeWidth NOTIFY strokeWidthChanged)
     Q_PROPERTY(QColor strokeColor READ strokeColor WRITE setStrokeColor NOTIFY strokeColorChanged)
@@ -311,6 +314,7 @@ public:
     Q_INVOKABLE bool commitChanges();
 
     bool hasSelection() const;
+    bool isImage() const;
 
     AnnotationTool::Options options() const;
 

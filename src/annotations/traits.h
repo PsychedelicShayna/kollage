@@ -21,6 +21,7 @@ namespace Traits
 struct Geometry;
 struct Interactive;
 struct Visual;
+struct Image;
 struct Stroke;
 namespace ImageEffects
 {
@@ -42,6 +43,7 @@ struct Transform;
 using OptTuple = std::tuple<std::optional<Geometry>,
                             std::optional<Interactive>,
                             std::optional<Visual>,
+                            std::optional<Image>,
                             std::optional<Stroke>,
                             std::optional<Fill>,
                             std::optional<Highlight>,
@@ -195,6 +197,11 @@ struct Visual {
     QRectF rect{};
 };
 
+struct Image {
+    COMMON_TRAIT_DEFS(Image)
+    QImage pixels;
+};
+
 struct Stroke {
     COMMON_TRAIT_DEFS(Stroke)
     // The pen to use for Stroke::path.
@@ -324,7 +331,7 @@ struct Crop {
 struct Transform {
     COMMON_TRAIT_DEFS(Transform)
     QMatrix4x4 matrix;
-    operator QTransform () const
+    operator QTransform() const
     {
         return matrix.toTransform();
     }

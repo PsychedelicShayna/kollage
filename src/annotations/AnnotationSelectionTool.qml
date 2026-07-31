@@ -94,7 +94,9 @@ AnimatedLoader {
                     const map = Utils.handleResizeProperties(documentMousePos.x - lastDocumentPos.x,
                                                              documentMousePos.y - lastDocumentPos.y,
                                                              effectiveEdges,
-                                                             root.document)
+                                                             root.document,
+                                                             root.document.selectedItem.image,
+                                                             centroid.modifiers & Qt.ControlModifier)
                     effectiveEdges = map.edges
                     root.document.selectedItem.applyTransform(map.matrix)
                     lastDocumentPos = documentMousePos;
