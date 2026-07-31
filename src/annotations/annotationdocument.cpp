@@ -14,6 +14,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QScreen>
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <source_location>
@@ -345,7 +346,7 @@ void AnnotationDocumentPrivate::paintImageView(QPainter *painter, const QImage &
     }
 }
 
-void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegion &region, qsizetype endLayer) const
+void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegion &region, qsizetype endLayer, qsizetype startLayer) const
 {
     if (!painter || region.isEmpty()) {
         return;
@@ -355,7 +356,8 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
     if (endLayer < 0 || endLayer > layers.size()) {
         endLayer = layers.size();
     }
-    if (endLayer == 0) {
+    startLayer = qBound<qsizetype>(0, startLayer, endLayer);
+    if (startLayer == endLayer) {
         return;
     }
 
@@ -363,7 +365,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         return this->renderedLayer(layer);
     };
 
-    const bool hasHighlighter = std::any_of(layers.cbegin(), layers.cbegin() + endLayer, [&](const auto &layer) {
+    const bool hasHighlighter = std::any_of(layers.cbegin() + startLayer, layers.cbegin() + endLayer, [&](const auto &layer) {
         const auto rendered = renderedLayer(layer);
         if (!rendered || !rendered->visibleTraits()) {
             return false;
@@ -388,7 +390,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         }
     }
 
-    for (qsizetype index = 0; index < endLayer; ++index) {
+    for (qsizetype index = startLayer; index < endLayer; ++index) {
         const auto rendered = renderedLayer(layers[index]);
         if (!rendered || !rendered->visibleTraits()) {
             continue;
@@ -1145,6 +1147,103 @@ QRectF AnnotationDocument::selectionGeometryBounds() const
     return bounds;
 }
 
+QString AnnotationDocument::mergeSelectionError() const
+{
+    if (d->selectedIds.size() < 2) {
+        return QStringLiteral("Select at least two layers to merge.");
+    }
+    QList<qsizetype> indices;
+    indices.reserve(d->selectedIds.size());
+    for (const auto id : d->selectedIds) {
+        const auto layer = d->history.layerStore().find(id);
+        const auto index = d->history.layerStore().indexOf(id);
+        if (!layer || index < 0 || layer->kind == LayerKind::Blur || layer->kind == LayerKind::Pixelate || layer->kind == LayerKind::Highlighter) {
+            return QStringLiteral("Merge requires contiguous layers without backdrop-dependent effects.");
+        }
+        indices.append(index);
+    }
+    std::sort(indices.begin(), indices.end());
+    if (indices.back() - indices.front() + 1 != indices.size()) {
+        return QStringLiteral("Merge requires contiguous layers without backdrop-dependent effects.");
+    }
+    return {};
+}
+
+bool AnnotationDocument::canMergeSelection() const
+{
+    return mergeSelectionError().isEmpty();
+}
+
+LayerId AnnotationDocument::mergeSelectedItems()
+{
+    commitSelectionTransform();
+    d->selectedItemWrapper->commitChanges();
+    if (!canMergeSelection()) {
+        return {};
+    }
+
+    QList<qsizetype> indices;
+    QRectF bounds;
+    bool hasBounds = false;
+    for (const auto id : d->selectedIds) {
+        const auto index = d->history.layerStore().indexOf(id);
+        const auto layer = d->history.layerStore().find(id);
+        indices.append(index);
+        bounds = hasBounds ? bounds.united(layer->renderRect()) : layer->renderRect();
+        hasBounds = true;
+    }
+    std::sort(indices.begin(), indices.end());
+    const auto firstIndex = indices.front();
+    const auto lastIndex = indices.back();
+    bounds = snapOutward(bounds, d->imageDpr);
+
+    const QSize pixelSize(qRound(bounds.width() * d->imageDpr), qRound(bounds.height() * d->imageDpr));
+    auto pixels = defaultImage(pixelSize, d->imageDpr);
+    if (pixels.isNull()) {
+        return {};
+    }
+    QPainter painter(&pixels);
+    painter.translate(-bounds.topLeft());
+    d->paintAnnotations(&painter, bounds.toAlignedRect(), lastIndex + 1, firstIndex);
+    painter.end();
+
+    auto merged = std::make_shared<HistoryItem>();
+    merged->id = d->history.allocateLayerId();
+    merged->kind = LayerKind::Image;
+    QPainterPath path;
+    path.addRect(bounds);
+    std::get<Traits::Geometry::Opt>(merged->traits()).emplace(path);
+    std::get<Traits::Interactive::Opt>(merged->traits()).emplace();
+    std::get<Traits::Visual::Opt>(merged->traits()).emplace();
+    std::get<Traits::Image::Opt>(merged->traits()).emplace(pixels);
+    Traits::initOptTuple(merged->traits());
+
+    const bool wasModified = d->history.isModified();
+    HistoryTransaction transaction;
+    transaction.item = merged;
+    transaction.selectionBefore = d->selectionState();
+    transaction.selectionAfter = SelectionState{{merged->id}, merged->id};
+    const auto &layers = d->history.layerStore().layers();
+    for (auto index = lastIndex; index >= firstIndex; --index) {
+        transaction.deltas.append(RemoveLayer{*layers[index], index});
+    }
+    transaction.deltas.append(InsertLayer{*merged, firstIndex});
+    const auto result = d->history.commit(std::move(transaction));
+    if (!result.undoListChanged) {
+        return {};
+    }
+
+    d->setRepaintRegion(bounds);
+    d->restoreHistorySelection();
+    Q_EMIT undoStackDepthChanged();
+    if (result.redoListChanged) {
+        Q_EMIT redoStackDepthChanged();
+    }
+    if (wasModified != d->history.isModified()) {
+        Q_EMIT modifiedChanged();
+    }
+    return merged->id;
+}
 QPainterPath AnnotationDocument::selectionPath() const
 {
     if (hasMultipleSelection()) {
@@ -1297,6 +1396,7 @@ void AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
     }
     setRepaintRegion(AnnotationDocument::RepaintType::Annotations);
     Q_EMIT q->undoStackDepthChanged();
+    Q_EMIT q->selectionChanged();
     if (result.redoListChanged) {
         Q_EMIT q->redoStackDepthChanged();
     }

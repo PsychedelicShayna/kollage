@@ -56,6 +56,8 @@ class KOLLAGE_EXPORT AnnotationDocument : public QObject
     Q_PROPERTY(bool multipleSelection READ hasMultipleSelection NOTIFY selectionChanged)
     Q_PROPERTY(QRectF selectionBounds READ selectionBounds NOTIFY selectionGeometryChanged)
     Q_PROPERTY(QPainterPath selectionPath READ selectionPath NOTIFY selectionGeometryChanged)
+    Q_PROPERTY(bool mergeSelectionEnabled READ canMergeSelection NOTIFY selectionChanged)
+    Q_PROPERTY(QString mergeSelectionError READ mergeSelectionError NOTIFY selectionChanged)
 
     /*!
      * \qmlproperty int AnnotationDocument::redoStackDepth
@@ -263,6 +265,9 @@ public:
     bool hasMultipleSelection() const;
     QRectF selectionBounds() const;
     QRectF selectionGeometryBounds() const;
+    bool canMergeSelection() const;
+    QString mergeSelectionError() const;
+    Q_INVOKABLE LayerId mergeSelectedItems();
     QPainterPath selectionPath() const;
     QList<LayerId> itemsAt(const QRectF &rect) const;
     LayerId selectedLayerId() const;
