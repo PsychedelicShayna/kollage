@@ -60,6 +60,8 @@ class KOLLAGE_EXPORT AnnotationViewport : public QQuickItem
      * \qmlproperty QPainterPath AnnotationViewport::hoveredMousePath
      */
     Q_PROPERTY(QPainterPath hoveredMousePath READ hoveredMousePath NOTIFY hoveredMousePathChanged)
+    Q_PROPERTY(int overlapCycleCurrent READ overlapCycleCurrent NOTIFY overlapCycleFeedbackChanged)
+    Q_PROPERTY(int overlapCycleTotal READ overlapCycleTotal NOTIFY overlapCycleFeedbackChanged)
 
 public:
     explicit AnnotationViewport(QQuickItem *parent = nullptr);
@@ -84,6 +86,9 @@ public:
     /// Hovered mouse interaction path in non-transformed logical document coordinates
     QPainterPath hoveredMousePath() const;
 
+    int overlapCycleCurrent() const;
+    int overlapCycleTotal() const;
+
 Q_SIGNALS:
     void viewportRectChanged();
     void documentChanged();
@@ -93,6 +98,7 @@ Q_SIGNALS:
     void pressedChanged();
     void anyPressedChanged();
     void hoveredMousePathChanged();
+    void overlapCycleFeedbackChanged();
 
 protected:
     void hoverEnterEvent(QHoverEvent *event) override;
@@ -101,6 +107,7 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     QSGNode *updatePaintNode(QSGNode *, UpdatePaintNodeData *) override;

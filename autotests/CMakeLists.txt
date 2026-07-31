@@ -16,10 +16,10 @@ add_test(NAME stackblurtest COMMAND stackblurtest_bin)
 # Timeout after 10 seconds in case it hangs.
 set_tests_properties(stackblurtest PROPERTIES TIMEOUT 10)
 add_executable(annotationmodeltest_bin annotationmodeltest.cpp)
-target_link_libraries(annotationmodeltest_bin PRIVATE Qt::Test Kollage)
+target_link_libraries(annotationmodeltest_bin PRIVATE Qt::Test Qt::Quick Kollage)
 ecm_mark_as_test(annotationmodeltest_bin)
 add_test(NAME annotationmodeltest COMMAND annotationmodeltest_bin)
-set_tests_properties(annotationmodeltest PROPERTIES TIMEOUT 10)
+set_tests_properties(annotationmodeltest PROPERTIES TIMEOUT 10 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 
 add_executable(stackblurbenchmark_bin
