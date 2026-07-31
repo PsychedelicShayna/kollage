@@ -28,6 +28,7 @@ private Q_SLOTS:
     void imageLayersRenderAndTransform();
     void canvasGrowthIsAtomicAndPixelAligned();
     void multiSelectionIsAtomicAndRestored();
+    void contiguousMergeIsPixelExactAndUndoable();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -468,6 +469,68 @@ void AnnotationModelTest::multiSelectionIsAtomicAndRestored()
     overlap.redo();
     QCOMPARE(overlap.renderToImage().pixelColor(8, 8), QColor(Qt::green));
     QVERIFY(selectedIds(overlap).isEmpty());
+}
+
+void AnnotationModelTest::contiguousMergeIsPixelExactAndUndoable()
+{
+    AnnotationDocument document;
+    QImage base(96, 64, QImage::Format_ARGB32_Premultiplied);
+    base.setDevicePixelRatio(2);
+    base.fill(Qt::white);
+    document.setBaseImage(base);
+    drawRectangle(document, {1, 1, 45, 30}, Qt::red);
+    const auto lowerSelected = drawRectangle(document, {8, 6, 24, 18}, QColor(0, 255, 0, 128));
+    const auto upperSelected = drawRectangle(document, {16, 10, 24, 18}, QColor(0, 0, 255, 180));
+    document.selectLayer(lowerSelected);
+    document.toggleItemSelection({20, 14, 0, 0});
+    QCOMPARE(selectedIds(document), QList<LayerId>({upperSelected, lowerSelected}));
+    QVERIFY(document.canMergeSelection());
+    QCOMPARE(document.mergeSelectionError(), QString{});
+
+    const auto before = document.renderToImage();
+    const auto depthBeforeMerge = document.undoStackDepth();
+    const auto merged = document.mergeSelectedItems();
+    QVERIFY(merged);
+    QCOMPARE(document.undoStackDepth(), depthBeforeMerge + 1);
+    QCOMPARE(selectedIds(document), QList<LayerId>({merged}));
+    QVERIFY(document.selectedItemWrapper()->isImage());
+    QCOMPARE(document.renderToImage(), before);
+
+    document.undo();
+    QCOMPARE(document.renderToImage(), before);
+    QCOMPARE(selectedIds(document), QList<LayerId>({upperSelected, lowerSelected}));
+    QCOMPARE(document.itemsAt({20, 14, 0, 0}).first(), upperSelected);
+    document.redo();
+    QCOMPARE(document.renderToImage(), before);
+    QCOMPARE(selectedIds(document), QList<LayerId>({merged}));
+
+    AnnotationDocument nonContiguous;
+    nonContiguous.setBaseImage(base);
+    const auto bottom = drawRectangle(nonContiguous, {4, 4, 20, 20}, Qt::red);
+    drawRectangle(nonContiguous, {4, 4, 20, 20}, Qt::green);
+    const auto top = drawRectangle(nonContiguous, {4, 4, 20, 20}, Qt::blue);
+    nonContiguous.selectLayer(bottom);
+    nonContiguous.toggleItemSelection({8, 8, 0, 0});
+    QCOMPARE(selectedIds(nonContiguous), QList<LayerId>({top, bottom}));
+    QVERIFY(!nonContiguous.canMergeSelection());
+    QCOMPARE(nonContiguous.mergeSelectionError(), QStringLiteral("Merge requires contiguous layers without backdrop-dependent effects."));
+    QCOMPARE(nonContiguous.mergeSelectedItems(), LayerId{});
+    nonContiguous.bringForward(bottom);
+    QVERIFY(nonContiguous.canMergeSelection());
+    nonContiguous.undo();
+    QVERIFY(!nonContiguous.canMergeSelection());
+
+    AnnotationDocument backdropDependent;
+    backdropDependent.setBaseImage(base);
+    backdropDependent.tool()->setType(AnnotationTool::BlurTool);
+    backdropDependent.tool()->setStrength(1);
+    backdropDependent.beginItem({4, 4});
+    backdropDependent.continueItem({24, 24});
+    backdropDependent.finishItem();
+    drawRectangle(backdropDependent, {8, 8, 8, 8}, Qt::blue);
+    backdropDependent.selectItems({0, 0, 30, 30});
+    QVERIFY(!backdropDependent.canMergeSelection());
+    QCOMPARE(backdropDependent.mergeSelectionError(), QStringLiteral("Merge requires contiguous layers without backdrop-dependent effects."));
 }
 
 void AnnotationModelTest::canvasGrowthIsAtomicAndPixelAligned()

@@ -119,7 +119,7 @@ public:
     // Paint the annotations intersecting the region.
     // The region is expected to be in image coordinates.
     // If the span is not set, all annotations intersecting the region will be painted.
-    void paintAnnotations(QPainter *painter, const QRegion &imageRegion, qsizetype endLayer = -1) const;
+    void paintAnnotations(QPainter *painter, const QRegion &imageRegion, qsizetype endLayer = -1, qsizetype startLayer = 0) const;
 
     // Composite the base image and layers below the given exclusive index.
     QImage rangeImage(qsizetype endLayer) const;

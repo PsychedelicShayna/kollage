@@ -35,6 +35,7 @@ public:
     void setCanvasState(const CanvasState &state);
     const SelectionState &selectionState() const;
     void setSelectionState(const SelectionState &state);
+    LayerId allocateLayerId();
 
     HistoryItem::shared_ptr beginLayer(const HistoryItem::shared_ptr &item);
     ListsChangedResult finishPendingLayer();

@@ -78,6 +78,11 @@ void History::setSelectionState(const SelectionState &state)
     m_selection = state;
 }
 
+LayerId History::allocateLayerId()
+{
+    return m_nextId++;
+}
+
 HistoryItem::shared_ptr History::beginLayer(const HistoryItem::shared_ptr &item)
 {
     if (!item || m_pendingItem) {
