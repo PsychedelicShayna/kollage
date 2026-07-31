@@ -145,6 +145,9 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
 
     d->document = doc;
     d->resetOverlapCycle();
+    d->repaintBaseImage = true;
+    d->repaintAnnotations = true;
+    ++d->contentGeneration;
     auto repaint = [this](AnnotationDocument::RepaintTypes types) {
         using RepaintType = AnnotationDocument::RepaintType;
         if (types.testFlag(RepaintType::BaseImage)) {

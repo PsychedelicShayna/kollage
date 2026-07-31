@@ -58,6 +58,8 @@ class KOLLAGE_EXPORT AnnotationDocument : public QObject
     Q_PROPERTY(QPainterPath selectionPath READ selectionPath NOTIFY selectionGeometryChanged)
     Q_PROPERTY(bool mergeSelectionEnabled READ canMergeSelection NOTIFY selectionChanged)
     Q_PROPERTY(QString mergeSelectionError READ mergeSelectionError NOTIFY selectionChanged)
+    Q_PROPERTY(LayerModel *layerModel READ layerModel CONSTANT)
+    Q_PROPERTY(bool autoJoinEnabled READ autoJoinEnabled WRITE setAutoJoinEnabled NOTIFY autoJoinEnabledChanged)
 
     /*!
      * \qmlproperty int AnnotationDocument::redoStackDepth
@@ -242,6 +244,9 @@ public:
     void beginItem(const QPointF &point);
     void continueItem(const QPointF &point, AnnotationDocument::ContinueOptions options = ContinueOption::NoOptions);
     void finishItem();
+    LayerModel *layerModel() const;
+    bool autoJoinEnabled() const;
+    void setAutoJoinEnabled(bool enabled);
 
     // For managing an existing item
     /*!
@@ -258,6 +263,7 @@ public:
     Q_INVOKABLE void deleteSelectedItem();
     Q_INVOKABLE void toggleItemSelection(const QRectF &rect);
     Q_INVOKABLE void selectItems(const QRectF &rect);
+    Q_INVOKABLE void toggleLayerSelection(LayerId id);
     Q_INVOKABLE void applySelectionTransform(const QMatrix4x4 &matrix);
     Q_INVOKABLE bool commitSelectionTransform();
     QVariantList selectedLayerIds() const;
@@ -276,11 +282,15 @@ public:
     Q_INVOKABLE void sendBackward(LayerId id);
     Q_INVOKABLE void bringToFront(LayerId id);
     Q_INVOKABLE void sendToBack(LayerId id);
+    Q_INVOKABLE bool moveLayer(LayerId id, qsizetype destinationIndex);
+    Q_INVOKABLE LayerId createRasterLayer();
 
 Q_SIGNALS:
     void selectedItemWrapperChanged();
     void selectionChanged();
     void selectionGeometryChanged();
+    void autoJoinEnabledChanged();
+    void autoJoinRejected(const QString &message);
     void undoStackDepthChanged();
     void redoStackDepthChanged();
     void canvasRectChanged();
@@ -295,6 +305,7 @@ private:
     friend class SelectedItemWrapper;
     friend class SelectedItemWrapperPrivate;
     friend class AnnotationViewport;
+    friend class LayerModel;
 
     std::unique_ptr<AnnotationDocumentPrivate> d;
 };

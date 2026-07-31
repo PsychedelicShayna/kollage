@@ -39,11 +39,13 @@ class AnnotationDocumentPrivate
     friend class SelectedItemWrapper;
     friend class SelectedItemWrapperPrivate;
     friend class AnnotationViewport;
+    friend class LayerModel;
 
 public:
     AnnotationDocument *const q = nullptr;
     AnnotationTool *const tool = nullptr;
     SelectedItemWrapper *const selectedItemWrapper = nullptr;
+    LayerModel *const layerModel = nullptr;
 
     // The rectangle that contains the document area.
     QRectF canvasRect;
@@ -79,12 +81,15 @@ public:
     QList<LayerId> selectedIds;
     LayerId primaryId = 0;
     QHash<LayerId, HistoryItem::shared_ptr> groupTempItems;
+    bool autoJoinEnabled = false;
+    LayerId autoJoinTargetId = 0;
     History history;
 
     AnnotationDocumentPrivate(AnnotationDocument *q)
         : q(q)
         , tool(new AnnotationTool(q))
         , selectedItemWrapper(new SelectedItemWrapper(q))
+        , layerModel(new LayerModel(q))
     {
     }
 
@@ -125,7 +130,7 @@ public:
     QImage rangeImage(qsizetype endLayer) const;
 
     bool addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas = std::nullopt);
-    void reorderLayer(LayerId id, qsizetype index);
+    bool reorderLayer(LayerId id, qsizetype index);
 
     // Repaint if rect size is more than 0x0 and intersects with the canvas.
     // Takes a rectangle with document coordinates.

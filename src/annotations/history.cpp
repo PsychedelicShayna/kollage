@@ -320,9 +320,26 @@ bool History::apply(const HistoryDelta &delta, bool forward)
                 return m_layers.update(forward ? change.after : change.before);
             } else if constexpr (std::is_same_v<T, ReorderLayer>) {
                 return m_layers.reorder(change.id, forward ? change.afterIndex : change.beforeIndex);
+            } else if constexpr (std::is_same_v<T, AutoJoinLayer>) {
+                if (!forward) {
+                    return m_layers.update(change.before);
+                }
+                if (!m_layers.update(change.after)) {
+                    return false;
+                }
+                if (m_layers.find(change.strokeId) && !m_layers.remove(change.strokeId)) {
+                    m_layers.update(change.before);
+                    return false;
+                }
+                if (m_pendingItem && m_pendingItem->id == change.strokeId) {
+                    m_pendingItem.reset();
+                }
+                return true;
             } else if constexpr (std::is_same_v<T, ResizeCanvas>) {
                 m_canvas = forward ? change.after : change.before;
                 return true;
+            } else {
+                static_assert(!sizeof(T), "Unhandled history delta");
             }
         },
         delta);

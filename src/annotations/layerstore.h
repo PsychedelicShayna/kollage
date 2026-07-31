@@ -7,11 +7,14 @@
 #include "kollage_export.h"
 #include "traits.h"
 
+#include <QAbstractListModel>
 #include <QList>
 #include <QtTypes>
 #include <memory>
 #include <optional>
 #include <variant>
+class AnnotationDocument;
+
 using LayerId = quint64;
 
 enum class LayerKind {
@@ -68,6 +71,31 @@ private:
     List m_layers;
 };
 
+class KOLLAGE_EXPORT LayerModel : public QAbstractListModel
+{
+    Q_OBJECT
+
+public:
+    enum Role {
+        LayerIdRole = Qt::UserRole + 1,
+        KindRole,
+        LabelRole,
+        ZIndexRole,
+        SelectedRole,
+        PrimaryRole,
+    };
+    Q_ENUM(Role)
+
+    explicit LayerModel(AnnotationDocument *document);
+
+    int rowCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+private:
+    AnnotationDocument *const m_document;
+};
+
 struct InsertLayer {
     LayerRecord after;
     qsizetype index = -1;
@@ -90,6 +118,12 @@ struct ReorderLayer {
     qsizetype afterIndex = -1;
 };
 
+struct AutoJoinLayer {
+    LayerRecord before;
+    LayerRecord after;
+    LayerId strokeId = 0;
+};
+
 struct CanvasState {
     QRectF rect;
     QColor background = Qt::transparent;
@@ -110,7 +144,7 @@ struct SelectionState {
     bool operator==(const SelectionState &other) const = default;
 };
 
-using HistoryDelta = std::variant<InsertLayer, RemoveLayer, UpdateLayer, ReorderLayer, ResizeCanvas>;
+using HistoryDelta = std::variant<InsertLayer, RemoveLayer, UpdateLayer, ReorderLayer, AutoJoinLayer, ResizeCanvas>;
 
 struct HistoryTransaction {
     QList<HistoryDelta> deltas;

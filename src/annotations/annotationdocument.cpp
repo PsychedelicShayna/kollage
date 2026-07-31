@@ -64,6 +64,25 @@ SelectedItemWrapper *AnnotationDocument::selectedItemWrapper() const
     return d->selectedItemWrapper;
 }
 
+LayerModel *AnnotationDocument::layerModel() const
+{
+    return d->layerModel;
+}
+
+bool AnnotationDocument::autoJoinEnabled() const
+{
+    return d->autoJoinEnabled;
+}
+
+void AnnotationDocument::setAutoJoinEnabled(bool enabled)
+{
+    if (d->autoJoinEnabled == enabled) {
+        return;
+    }
+    d->autoJoinEnabled = enabled;
+    Q_EMIT autoJoinEnabledChanged();
+}
+
 int AnnotationDocument::undoStackDepth() const
 {
     return d->history.undoDepth();
@@ -607,7 +626,7 @@ void AnnotationDocumentPrivate::setSelection(const SelectionState &requested, bo
     const auto &layers = history.layerStore().layers();
     for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
         const auto &layer = *it;
-        if (layer && requested.ids.contains(layer->id) && Traits::canBeVisible(layer->traits())) {
+        if (layer && requested.ids.contains(layer->id) && (Traits::canBeVisible(layer->traits()) || layer->kind == LayerKind::Raster)) {
             selection.ids.append(layer->id);
         }
     }
@@ -716,6 +735,21 @@ void AnnotationDocument::beginItem(const QPointF &point)
 {
     if (!d->tool->isCreationTool()) {
         return;
+    }
+
+    d->autoJoinTargetId = 0;
+    if (d->autoJoinEnabled) {
+        const auto target = d->selectedIds.size() == 1 ? d->history.layerStore().find(d->selectedIds.front()) : nullptr;
+        const auto targetKind = target ? target->kind : LayerKind::Blur;
+        const auto newTool = d->tool->type();
+        const bool targetIsSelfContained = target && targetKind != LayerKind::Blur && targetKind != LayerKind::Pixelate && targetKind != LayerKind::Highlighter;
+        const bool toolIsSelfContained =
+            newTool != AnnotationTool::BlurTool && newTool != AnnotationTool::PixelateTool && newTool != AnnotationTool::HighlighterTool;
+        if (targetIsSelfContained && toolIsSelfContained) {
+            d->autoJoinTargetId = target->id;
+        } else {
+            Q_EMIT autoJoinRejected(QStringLiteral("Auto-join requires one self-contained target and drawing tool."));
+        }
     }
 
     // if the last item was not valid, discard it (for instance a rectangle with 0 size)
@@ -963,6 +997,63 @@ void AnnotationDocument::finishItem()
     if (isSelected) {
         *currentItem = *item;
     }
+
+    if (d->autoJoinTargetId != 0) {
+        const auto target = d->history.layerStore().find(d->autoJoinTargetId);
+        const auto targetIndex = d->history.layerStore().indexOf(d->autoJoinTargetId);
+        const auto pendingIndex = d->history.layerStore().indexOf(currentItem->id);
+        if (target && targetIndex >= 0 && pendingIndex >= 0) {
+            d->history.layerStore().reorder(currentItem->id, targetIndex + 1);
+            QRectF bounds = currentItem->renderRect();
+            if (Traits::canBeVisible(target->traits())) {
+                bounds = bounds.united(target->renderRect());
+            }
+            bounds = snapOutward(bounds, d->imageDpr);
+            const QSize pixelSize(qRound(bounds.width() * d->imageDpr), qRound(bounds.height() * d->imageDpr));
+            auto pixels = defaultImage(pixelSize, d->imageDpr);
+            if (!pixels.isNull()) {
+                QPainter painter(&pixels);
+                painter.translate(-bounds.topLeft());
+                d->paintAnnotations(&painter, bounds.toAlignedRect(), targetIndex + 2, targetIndex);
+                painter.end();
+
+                HistoryItem joined = *target;
+                joined.kind = LayerKind::Raster;
+                joined.traits() = {};
+                QPainterPath path;
+                path.addRect(bounds);
+                std::get<Traits::Geometry::Opt>(joined.traits()).emplace(path);
+                std::get<Traits::Interactive::Opt>(joined.traits()).emplace();
+                std::get<Traits::Visual::Opt>(joined.traits()).emplace();
+                std::get<Traits::Image::Opt>(joined.traits()).emplace(pixels);
+                Traits::initOptTuple(joined.traits());
+
+                const bool wasModified = d->history.isModified();
+                HistoryTransaction transaction;
+                transaction.item = std::make_shared<HistoryItem>(joined);
+                transaction.selectionBefore = SelectionState{{target->id}, target->id};
+                transaction.selectionAfter = transaction.selectionBefore;
+                transaction.deltas.append(AutoJoinLayer{*target, joined, currentItem->id});
+                const auto result = d->history.commit(std::move(transaction));
+                if (result.undoListChanged) {
+                    d->autoJoinTargetId = 0;
+                    d->setRepaintRegion(bounds.united(target->renderRect()));
+                    d->restoreHistorySelection();
+                    Q_EMIT undoStackDepthChanged();
+                    if (result.redoListChanged) {
+                        Q_EMIT redoStackDepthChanged();
+                    }
+                    if (wasModified != d->history.isModified()) {
+                        Q_EMIT modifiedChanged();
+                    }
+                    return;
+                }
+            }
+            d->history.layerStore().reorder(currentItem->id, pendingIndex);
+        }
+    }
+    d->autoJoinTargetId = 0;
+
     const bool wasModified = d->history.isModified();
     const auto result = d->history.finishPendingLayer();
     if (!result.undoListChanged) {
@@ -1001,6 +1092,21 @@ void AnnotationDocument::toggleItemSelection(const QRectF &rect)
     } else {
         selection.ids.prepend(item->id);
         selection.primary = item->id;
+    }
+    d->setSelection(selection);
+}
+
+void AnnotationDocument::toggleLayerSelection(LayerId id)
+{
+    d->selectedItemWrapper->commitChanges();
+    auto selection = d->selectionState();
+    if (selection.ids.removeOne(id)) {
+        if (selection.primary == id) {
+            selection.primary = selection.ids.value(0);
+        }
+    } else if (d->history.layerStore().find(id)) {
+        selection.ids.prepend(id);
+        selection.primary = id;
     }
     d->setSelection(selection);
 }
@@ -1362,6 +1468,38 @@ void AnnotationDocument::sendToBack(LayerId id)
     d->reorderLayer(id, 0);
 }
 
+bool AnnotationDocument::moveLayer(LayerId id, qsizetype destinationIndex)
+{
+    return d->reorderLayer(id, destinationIndex);
+}
+
+LayerId AnnotationDocument::createRasterLayer()
+{
+    auto layer = std::make_shared<HistoryItem>();
+    layer->id = d->history.allocateLayerId();
+    layer->kind = LayerKind::Raster;
+
+    const bool wasModified = d->history.isModified();
+    HistoryTransaction transaction;
+    transaction.item = layer;
+    transaction.selectionBefore = d->selectionState();
+    transaction.selectionAfter = SelectionState{{layer->id}, layer->id};
+    transaction.deltas.append(InsertLayer{*layer, d->history.layerStore().size()});
+    const auto result = d->history.commit(std::move(transaction));
+    if (!result.undoListChanged) {
+        return {};
+    }
+    d->restoreHistorySelection();
+    Q_EMIT undoStackDepthChanged();
+    if (result.redoListChanged) {
+        Q_EMIT redoStackDepthChanged();
+    }
+    if (wasModified != d->history.isModified()) {
+        Q_EMIT modifiedChanged();
+    }
+    return layer->id;
+}
+
 bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas)
 {
     const auto nextCanvas = canvas ? canvas : grownCanvasForItem(*item);
@@ -1387,12 +1525,12 @@ bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item, con
     }
     return true;
 }
-void AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
+bool AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
 {
     const bool wasModified = history.isModified();
     const auto result = history.reorderLayer(id, index);
     if (!result.undoListChanged) {
-        return;
+        return false;
     }
     setRepaintRegion(AnnotationDocument::RepaintType::Annotations);
     Q_EMIT q->undoStackDepthChanged();
@@ -1403,6 +1541,7 @@ void AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
     if (wasModified != history.isModified()) {
         Q_EMIT q->modifiedChanged();
     }
+    return true;
 }
 
 void AnnotationDocumentPrivate::setRepaintRegion(const QRectF &rect, AnnotationDocument::RepaintTypes types)
