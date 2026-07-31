@@ -1,0 +1,205 @@
+// SPDX-FileCopyrightText: 2026 Alexandra Shayna Kömmerling
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+#include "../src/annotations/annotationdocument.h"
+#include "../src/annotations/history.h"
+
+#include <QTest>
+
+class AnnotationModelTest : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void transactionsPreserveStableLayers();
+    void transientCreationCommitsOnce();
+    void reorderIsAtomicAndUndoable();
+    void renderingAndHitTestingShareOrder();
+    void canvasMetadataSurvivesLayerCreation();
+    void effectsSampleLowerLayers();
+};
+
+static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
+{
+    auto result = std::make_shared<LayerRecord>();
+    QPainterPath path;
+    path.addRect(rect);
+    std::get<Traits::Geometry::Opt>(result->traits()).emplace(path);
+    std::get<Traits::Fill::Opt>(result->traits()).emplace(QBrush(color));
+    return result;
+}
+
+static LayerId drawRectangle(AnnotationDocument &document, const QRectF &rect, const QColor &color)
+{
+    document.tool()->setType(AnnotationTool::RectangleTool);
+    document.tool()->setFillColor(color);
+    document.tool()->setStrokeWidth(0);
+    document.beginItem(rect.topLeft());
+    document.continueItem(rect.bottomRight());
+    document.finishItem();
+    return document.selectedLayerId();
+}
+
+void AnnotationModelTest::transactionsPreserveStableLayers()
+{
+    History history;
+    auto bottom = layer({0, 0, 10, 10}, Qt::red);
+    auto top = layer({0, 0, 10, 10}, Qt::blue);
+    QVERIFY(history.push(bottom).undoListChanged);
+    QVERIFY(history.push(top).undoListChanged);
+    const LayerId bottomId = history.layerStore().layers()[0]->id;
+    const LayerId topId = history.layerStore().layers()[1]->id;
+
+    auto edited = std::make_shared<LayerRecord>(*history.layerStore().find(bottomId));
+    auto &brush = std::get<Traits::Fill::Brush>(std::get<Traits::Fill::Opt>(edited->traits()).value());
+    brush.setColor(Qt::green);
+    QVERIFY(history.push(edited).undoListChanged);
+    QCOMPARE(history.layerStore().layers()[0]->id, bottomId);
+    QCOMPARE(history.layerStore().layers()[1]->id, topId);
+    QCOMPARE(std::get<Traits::Fill::Brush>(std::get<Traits::Fill::Opt>(history.layerStore().find(bottomId)->traits()).value()).color(), QColor(Qt::green));
+
+    QVERIFY(history.removeLayer(bottomId).undoListChanged);
+    QCOMPARE(history.layerStore().size(), 1);
+    QVERIFY(history.undo());
+    QCOMPARE(history.layerStore().layers()[0]->id, bottomId);
+    QVERIFY(history.undo());
+    QCOMPARE(std::get<Traits::Fill::Brush>(std::get<Traits::Fill::Opt>(history.layerStore().find(bottomId)->traits()).value()).color(), QColor(Qt::red));
+    QVERIFY(history.redo());
+    QVERIFY(history.redo());
+    QCOMPARE(history.layerStore().size(), 1);
+}
+
+void AnnotationModelTest::reorderIsAtomicAndUndoable()
+{
+    History history;
+    auto first = layer({0, 0, 5, 5});
+    auto second = layer({0, 0, 5, 5}, Qt::blue);
+    history.push(first);
+    history.push(second);
+    const LayerId firstId = history.layerStore().layers()[0]->id;
+    const LayerId secondId = history.layerStore().layers()[1]->id;
+    history.setModified(false);
+
+    QVERIFY(history.reorderLayer(firstId, 1).undoListChanged);
+    QCOMPARE(history.layerStore().layers()[0]->id, secondId);
+    QVERIFY(history.isModified());
+    QVERIFY(history.undo());
+    QCOMPARE(history.layerStore().layers()[0]->id, firstId);
+    QVERIFY(!history.isModified());
+
+    LayerRecord inserted = *layer({0, 0, 1, 1});
+    inserted.id = 100;
+    LayerRecord duplicate = inserted;
+    duplicate.id = firstId;
+    HistoryTransaction invalid;
+    invalid.deltas = {InsertLayer{inserted, 2}, InsertLayer{duplicate, 3}};
+    QVERIFY(!history.commit(invalid).undoListChanged);
+    QCOMPARE(history.layerStore().size(), 2);
+    QVERIFY(!history.layerStore().find(100));
+}
+
+void AnnotationModelTest::transientCreationCommitsOnce()
+{
+    AnnotationDocument document;
+    QImage base(20, 20, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    document.tool()->setType(AnnotationTool::RectangleTool);
+    document.tool()->setFillColor(Qt::red);
+
+    document.beginItem({2, 2});
+    QCOMPARE(document.undoStackDepth(), 0);
+    QVERIFY(!document.isModified());
+    document.continueItem({15, 15});
+    QCOMPARE(document.undoStackDepth(), 0);
+    document.finishItem();
+    QCOMPARE(document.undoStackDepth(), 1);
+    QVERIFY(document.isModified());
+    QCOMPARE(document.renderToImage().pixelColor(9, 9), QColor(Qt::red));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(9, 9), QColor(Qt::transparent));
+    document.redo();
+    QCOMPARE(document.renderToImage().pixelColor(9, 9), QColor(Qt::red));
+}
+
+void AnnotationModelTest::renderingAndHitTestingShareOrder()
+{
+    AnnotationDocument document;
+    QImage base(20, 20, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+
+    const LayerId red = drawRectangle(document, {2, 2, 15, 15}, Qt::red);
+    const LayerId blue = drawRectangle(document, {2, 2, 15, 15}, Qt::blue);
+    QCOMPARE(document.itemsAt({9, 9, 0, 0}), QList<LayerId>({blue, red}));
+    QCOMPARE(document.renderToImage().pixelColor(9, 9), QColor(Qt::blue));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(9, 9), QColor(Qt::red));
+    document.redo();
+    QCOMPARE(document.itemsAt({9, 9, 0, 0}), QList<LayerId>({blue, red}));
+    QCOMPARE(document.renderToImage().pixelColor(9, 9), QColor(Qt::blue));
+
+    document.sendToBack(blue);
+    QCOMPARE(document.itemsAt({9, 9, 0, 0}), QList<LayerId>({red, blue}));
+    QCOMPARE(document.renderToImage().pixelColor(9, 9), QColor(Qt::red));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(9, 9), QColor(Qt::blue));
+
+    document.selectLayer(red);
+    document.selectedItemWrapper()->setFillColor(Qt::green);
+    QVERIFY(document.selectedItemWrapper()->commitChanges());
+    QCOMPARE(document.itemsAt({9, 9, 0, 0}), QList<LayerId>({blue, red}));
+    QCOMPARE(document.selectedItemWrapper()->fillColor(), QColor(Qt::green));
+    document.undo();
+    QCOMPARE(document.selectedLayerId(), red);
+    QCOMPARE(document.selectedItemWrapper()->fillColor(), QColor(Qt::red));
+    QCOMPARE(document.itemsAt({9, 9, 0, 0}), QList<LayerId>({blue, red}));
+    document.redo();
+    QCOMPARE(document.selectedItemWrapper()->fillColor(), QColor(Qt::green));
+}
+void AnnotationModelTest::canvasMetadataSurvivesLayerCreation()
+{
+    AnnotationDocument document;
+    QImage base(20, 20, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+    document.setBaseImage(base);
+    document.cropCanvas({2, 2, 10, 10});
+    QCOMPARE(document.canvasRect(), QRectF(2, 2, 10, 10));
+    QCOMPARE(document.undoStackDepth(), 1);
+
+    drawRectangle(document, {3, 3, 4, 4}, Qt::red);
+    QCOMPARE(document.undoStackDepth(), 2);
+    document.undo();
+    QCOMPARE(document.canvasRect(), QRectF(2, 2, 10, 10));
+    document.undo();
+    QCOMPARE(document.canvasRect(), QRectF(0, 0, 20, 20));
+    document.redo();
+    QCOMPARE(document.canvasRect(), QRectF(2, 2, 10, 10));
+}
+
+void AnnotationModelTest::effectsSampleLowerLayers()
+{
+    for (const auto tool : {AnnotationTool::BlurTool, AnnotationTool::PixelateTool}) {
+        AnnotationDocument document;
+        QImage base(24, 24, QImage::Format_ARGB32_Premultiplied);
+        base.fill(Qt::transparent);
+        document.setBaseImage(base);
+        drawRectangle(document, {1, 1, 22, 22}, Qt::red);
+        document.tool()->setType(tool);
+        document.tool()->setStrength(1);
+        document.beginItem({4, 4});
+        document.continueItem({20, 20});
+        document.finishItem();
+        const auto rendered = document.renderToImage();
+        QVERIFY(!rendered.isNull());
+        const auto center = rendered.pixelColor(12, 12);
+        QCOMPARE(center.alpha(), 255);
+        QVERIFY(center.red() > 200);
+        QVERIFY(center.green() < 20);
+        QVERIFY(center.blue() < 20);
+    }
+}
+
+QTEST_GUILESS_MAIN(AnnotationModelTest)
+
+#include "annotationmodeltest.moc"

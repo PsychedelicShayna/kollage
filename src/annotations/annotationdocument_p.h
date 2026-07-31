@@ -13,6 +13,7 @@ class SelectedItemWrapperPrivate
     friend class AnnotationDocument;
     friend class AnnotationDocumentPrivate;
     friend class AnnotationViewport;
+
 public:
     SelectedItemWrapper *const q;
     AnnotationDocument *const document;
@@ -23,7 +24,8 @@ public:
     SelectedItemWrapperPrivate(SelectedItemWrapper *q, AnnotationDocument *document)
         : q(q)
         , document(document)
-    {}
+    {
+    }
 
     void setSelectedItem(const HistoryItem::const_shared_ptr &item);
     // Resets the selected item, temp item and options.
@@ -36,6 +38,7 @@ class AnnotationDocumentPrivate
     friend class SelectedItemWrapper;
     friend class SelectedItemWrapperPrivate;
     friend class AnnotationViewport;
+
 public:
     AnnotationDocument *const q = nullptr;
     AnnotationTool *const tool = nullptr;
@@ -77,7 +80,8 @@ public:
         : q(q)
         , tool(new AnnotationTool(q))
         , selectedItemWrapper(new SelectedItemWrapper(q))
-    {}
+    {
+    }
 
     // Set the canvas rect, device pixel ratio and image size, then reset the images.
     void setCanvas(const QRectF &rect, qreal dpr, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
@@ -103,12 +107,13 @@ public:
     // Paint the annotations intersecting the region.
     // The region is expected to be in image coordinates.
     // If the span is not set, all annotations intersecting the region will be painted.
-    void paintAnnotations(QPainter *painter, const QRegion &imageRegion, std::optional<History::SubRange> range = std::nullopt) const;
+    void paintAnnotations(QPainter *painter, const QRegion &imageRegion, qsizetype endLayer = -1) const;
 
-    // Get an image that only uses a part of the history.
-    QImage rangeImage(History::SubRange range) const;
+    // Composite the base image and layers below the given exclusive index.
+    QImage rangeImage(qsizetype endLayer) const;
 
     void addItem(const HistoryItem::shared_ptr &item);
+    void reorderLayer(LayerId id, qsizetype index);
 
     // Repaint if rect size is more than 0x0 and intersects with the canvas.
     // Takes a rectangle with document coordinates.

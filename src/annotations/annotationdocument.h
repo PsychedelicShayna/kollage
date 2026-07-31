@@ -7,6 +7,7 @@
 #pragma once
 
 #include "annotationtool.h"
+#include "layerstore.h"
 
 #include "kollage_export.h"
 #include <QColor>
@@ -244,6 +245,13 @@ public:
      * \qmlmethod void AnnotationDocument::deleteSelectedItem()
      */
     Q_INVOKABLE void deleteSelectedItem();
+    QList<LayerId> itemsAt(const QRectF &rect) const;
+    LayerId selectedLayerId() const;
+    Q_INVOKABLE void selectLayer(LayerId id);
+    Q_INVOKABLE void bringForward(LayerId id);
+    Q_INVOKABLE void sendBackward(LayerId id);
+    Q_INVOKABLE void bringToFront(LayerId id);
+    Q_INVOKABLE void sendToBack(LayerId id);
 
 Q_SIGNALS:
     void selectedItemWrapperChanged();
