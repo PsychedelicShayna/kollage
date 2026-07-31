@@ -58,6 +58,16 @@ LayerStore &History::layerStore()
     return m_layers;
 }
 
+const CanvasState &History::canvasState() const
+{
+    return m_canvas;
+}
+
+void History::setCanvasState(const CanvasState &state)
+{
+    m_canvas = state;
+}
+
 HistoryItem::shared_ptr History::beginLayer(const HistoryItem::shared_ptr &item)
 {
     if (!item || m_pendingItem) {
@@ -94,6 +104,11 @@ HistoryItem::shared_ptr History::pendingItem() const
 
 History::ListsChangedResult History::push(const HistoryItem::shared_ptr &item)
 {
+    return push(item, std::nullopt);
+}
+
+History::ListsChangedResult History::push(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas)
+{
     if (!item) {
         return {};
     }
@@ -110,6 +125,9 @@ History::ListsChangedResult History::push(const HistoryItem::shared_ptr &item)
         transaction.deltas.append(UpdateLayer{*current, *item, index});
     } else {
         transaction.deltas.append(InsertLayer{*item, m_layers.size()});
+    }
+    if (canvas && *canvas != m_canvas) {
+        transaction.deltas.append(ResizeCanvas{m_canvas, *canvas});
     }
     transaction.item = item;
     return commit(std::move(transaction));
@@ -276,6 +294,7 @@ bool History::apply(const HistoryDelta &delta, bool forward)
             } else if constexpr (std::is_same_v<T, ReorderLayer>) {
                 return m_layers.reorder(change.id, forward ? change.afterIndex : change.beforeIndex);
             } else if constexpr (std::is_same_v<T, ResizeCanvas>) {
+                m_canvas = forward ? change.after : change.before;
                 return true;
             }
         },
