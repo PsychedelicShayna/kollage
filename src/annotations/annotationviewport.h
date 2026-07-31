@@ -62,6 +62,8 @@ class KOLLAGE_EXPORT AnnotationViewport : public QQuickItem
     Q_PROPERTY(QPainterPath hoveredMousePath READ hoveredMousePath NOTIFY hoveredMousePathChanged)
     Q_PROPERTY(int overlapCycleCurrent READ overlapCycleCurrent NOTIFY overlapCycleFeedbackChanged)
     Q_PROPERTY(int overlapCycleTotal READ overlapCycleTotal NOTIFY overlapCycleFeedbackChanged)
+    Q_PROPERTY(QRectF rubberBand READ rubberBand NOTIFY rubberBandChanged)
+    Q_PROPERTY(bool rubberBandActive READ rubberBandActive NOTIFY rubberBandChanged)
 
 public:
     explicit AnnotationViewport(QQuickItem *parent = nullptr);
@@ -88,6 +90,8 @@ public:
 
     int overlapCycleCurrent() const;
     int overlapCycleTotal() const;
+    QRectF rubberBand() const;
+    bool rubberBandActive() const;
 
 Q_SIGNALS:
     void viewportRectChanged();
@@ -99,6 +103,7 @@ Q_SIGNALS:
     void anyPressedChanged();
     void hoveredMousePathChanged();
     void overlapCycleFeedbackChanged();
+    void rubberBandChanged();
 
 protected:
     void hoverEnterEvent(QHoverEvent *event) override;

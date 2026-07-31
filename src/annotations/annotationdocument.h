@@ -51,6 +51,11 @@ class KOLLAGE_EXPORT AnnotationDocument : public QObject
      * \qmlproperty SelectedItemWrapper AnnotationDocument::selectedItem
      */
     Q_PROPERTY(SelectedItemWrapper *selectedItem READ selectedItemWrapper NOTIFY selectedItemWrapperChanged)
+    Q_PROPERTY(QVariantList selectedLayerIds READ selectedLayerIds NOTIFY selectionChanged)
+    Q_PROPERTY(qulonglong primaryLayerId READ primaryLayerId NOTIFY selectionChanged)
+    Q_PROPERTY(bool multipleSelection READ hasMultipleSelection NOTIFY selectionChanged)
+    Q_PROPERTY(QRectF selectionBounds READ selectionBounds NOTIFY selectionGeometryChanged)
+    Q_PROPERTY(QPainterPath selectionPath READ selectionPath NOTIFY selectionGeometryChanged)
 
     /*!
      * \qmlproperty int AnnotationDocument::redoStackDepth
@@ -249,6 +254,16 @@ public:
      * \qmlmethod void AnnotationDocument::deleteSelectedItem()
      */
     Q_INVOKABLE void deleteSelectedItem();
+    Q_INVOKABLE void toggleItemSelection(const QRectF &rect);
+    Q_INVOKABLE void selectItems(const QRectF &rect);
+    Q_INVOKABLE void applySelectionTransform(const QMatrix4x4 &matrix);
+    Q_INVOKABLE bool commitSelectionTransform();
+    QVariantList selectedLayerIds() const;
+    LayerId primaryLayerId() const;
+    bool hasMultipleSelection() const;
+    QRectF selectionBounds() const;
+    QRectF selectionGeometryBounds() const;
+    QPainterPath selectionPath() const;
     QList<LayerId> itemsAt(const QRectF &rect) const;
     LayerId selectedLayerId() const;
     Q_INVOKABLE void selectLayer(LayerId id);
@@ -259,6 +274,8 @@ public:
 
 Q_SIGNALS:
     void selectedItemWrapperChanged();
+    void selectionChanged();
+    void selectionGeometryChanged();
     void undoStackDepthChanged();
     void redoStackDepthChanged();
     void canvasRectChanged();

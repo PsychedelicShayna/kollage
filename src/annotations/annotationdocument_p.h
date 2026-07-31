@@ -6,6 +6,7 @@
 
 #include "annotationdocument.h"
 #include "history.h"
+#include <QHash>
 
 class SelectedItemWrapperPrivate
 {
@@ -75,6 +76,9 @@ public:
     // instead of the original item when rendering, but the original item will remain in history
     // until the changes are committed.
     HistoryItem::shared_ptr tempItem;
+    QList<LayerId> selectedIds;
+    LayerId primaryId = 0;
+    QHash<LayerId, HistoryItem::shared_ptr> groupTempItems;
     History history;
 
     AnnotationDocumentPrivate(AnnotationDocument *q)
@@ -104,6 +108,10 @@ public:
     // The rectangle is meant to be used as a way to make selecting an item more forgiving
     // by adding margins around the center of where the actual target point is.
     HistoryItem::const_shared_ptr itemAt(const QRectF &rect) const;
+    HistoryItem::const_shared_ptr renderedLayer(const HistoryItem::const_shared_ptr &layer) const;
+    SelectionState selectionState() const;
+    void setSelection(const SelectionState &selection, bool updateHistory = true, bool force = false);
+    void restoreHistorySelection();
 
     // Paint the section of the image intersecting the viewport.
     void paintImageView(QPainter *painter, const QImage &image, const QRectF &viewport = {}) const;

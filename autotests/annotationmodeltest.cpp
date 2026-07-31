@@ -27,6 +27,7 @@ private Q_SLOTS:
     void controlWheelCyclesOverlapStacks();
     void imageLayersRenderAndTransform();
     void canvasGrowthIsAtomicAndPixelAligned();
+    void multiSelectionIsAtomicAndRestored();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -59,9 +60,14 @@ public:
     using AnnotationViewport::wheelEvent;
 };
 
-static void sendMouse(TestViewport &viewport, QEvent::Type type, const QPointF &position, Qt::MouseButton button, Qt::MouseButtons buttons)
+static void sendMouse(TestViewport &viewport,
+                      QEvent::Type type,
+                      const QPointF &position,
+                      Qt::MouseButton button,
+                      Qt::MouseButtons buttons,
+                      Qt::KeyboardModifiers modifiers = Qt::NoModifier)
 {
-    QMouseEvent event(type, position, position, button, buttons, Qt::NoModifier);
+    QMouseEvent event(type, position, position, button, buttons, modifiers);
     if (type == QEvent::MouseButtonPress) {
         viewport.mousePressEvent(&event);
     } else if (type == QEvent::MouseMove) {
@@ -373,6 +379,95 @@ void AnnotationModelTest::imageLayersRenderAndTransform()
     QCOMPARE(document.renderToImage().pixelColor(5, 5), QColor(Qt::red));
     document.redo();
     QCOMPARE(document.renderToImage().pixelColor(13, 9), QColor(Qt::red));
+}
+
+static QList<LayerId> selectedIds(const AnnotationDocument &document)
+{
+    QList<LayerId> result;
+    for (const auto &id : document.selectedLayerIds()) {
+        result.append(id.toULongLong());
+    }
+    return result;
+}
+
+void AnnotationModelTest::multiSelectionIsAtomicAndRestored()
+{
+    AnnotationDocument document;
+    QImage base(64, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto left = drawRectangle(document, {2, 2, 10, 10}, Qt::red);
+    const auto middle = drawRectangle(document, {20, 2, 10, 10}, Qt::green);
+    drawRectangle(document, {40, 2, 10, 10}, Qt::blue);
+    document.tool()->setType(AnnotationTool::SelectTool);
+
+    QQuickWindow window;
+    TestViewport viewport;
+    viewport.setParentItem(window.contentItem());
+    viewport.setSize({64, 32});
+    viewport.setViewportRect({0, 0, 64, 32});
+    viewport.setDocument(&document);
+
+    document.selectLayer(left);
+    sendMouse(viewport, QEvent::MouseButtonPress, {24, 6}, Qt::LeftButton, Qt::LeftButton, Qt::ShiftModifier);
+    sendMouse(viewport, QEvent::MouseButtonRelease, {24, 6}, Qt::LeftButton, Qt::NoButton, Qt::ShiftModifier);
+    QCOMPARE(selectedIds(document), QList<LayerId>({middle, left}));
+    QCOMPARE(document.primaryLayerId(), middle);
+    sendMouse(viewport, QEvent::MouseButtonPress, {24, 6}, Qt::LeftButton, Qt::LeftButton, Qt::ShiftModifier);
+    sendMouse(viewport, QEvent::MouseButtonRelease, {24, 6}, Qt::LeftButton, Qt::NoButton, Qt::ShiftModifier);
+    QCOMPARE(selectedIds(document), QList<LayerId>({left}));
+
+    sendMouse(viewport, QEvent::MouseButtonPress, {0, 25}, Qt::LeftButton, Qt::LeftButton);
+    QVERIFY(viewport.rubberBandActive());
+    sendMouse(viewport, QEvent::MouseMove, {34, 0}, Qt::NoButton, Qt::LeftButton);
+    sendMouse(viewport, QEvent::MouseButtonRelease, {34, 0}, Qt::LeftButton, Qt::NoButton);
+    QVERIFY(!viewport.rubberBandActive());
+    QCOMPARE(selectedIds(document), QList<LayerId>({middle, left}));
+    QCOMPARE(document.primaryLayerId(), middle);
+
+    const auto beforeMove = document.selectionGeometryBounds();
+    const auto depthBeforeMove = document.undoStackDepth();
+    sendMouse(viewport, QEvent::MouseButtonPress, {24, 6}, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(viewport, QEvent::MouseMove, {28, 11}, Qt::NoButton, Qt::LeftButton);
+    QCOMPARE(document.selectionGeometryBounds(), beforeMove.translated(4, 5));
+    sendMouse(viewport, QEvent::MouseButtonRelease, {28, 11}, Qt::LeftButton, Qt::NoButton);
+    QCOMPARE(document.undoStackDepth(), depthBeforeMove + 1);
+    document.undo();
+    QCOMPARE(document.selectionGeometryBounds(), beforeMove);
+    QCOMPARE(selectedIds(document), QList<LayerId>({middle, left}));
+    document.redo();
+    QCOMPARE(document.selectionGeometryBounds(), beforeMove.translated(4, 5));
+
+    const auto beforeScale = document.selectionGeometryBounds();
+    const auto resize = Utils::handleResizeProperties(8, 0, Qt::RightEdge | Qt::BottomEdge, &document, true);
+    document.applySelectionTransform(resize.value(QStringLiteral("matrix")).value<QMatrix4x4>());
+    const auto afterScale = document.selectionGeometryBounds();
+    QVERIFY(afterScale.width() > beforeScale.width());
+    QVERIFY(qFuzzyCompare(afterScale.width() / afterScale.height(), beforeScale.width() / beforeScale.height()));
+    QVERIFY(document.commitSelectionTransform());
+    document.undo();
+    QCOMPARE(document.selectionGeometryBounds(), beforeScale);
+
+    AnnotationDocument overlap;
+    overlap.setBaseImage(base);
+    const auto bottom = drawRectangle(overlap, {4, 4, 16, 16}, Qt::red);
+    const auto center = drawRectangle(overlap, {4, 4, 16, 16}, Qt::green);
+    const auto top = drawRectangle(overlap, {4, 4, 16, 16}, Qt::blue);
+    overlap.selectLayer(bottom);
+    overlap.toggleItemSelection({8, 8, 0, 0});
+    QCOMPARE(selectedIds(overlap), QList<LayerId>({top, bottom}));
+    const auto depthBeforeDelete = overlap.undoStackDepth();
+    overlap.deleteSelectedItem();
+    QCOMPARE(overlap.undoStackDepth(), depthBeforeDelete + 1);
+    QCOMPARE(overlap.renderToImage().pixelColor(8, 8), QColor(Qt::green));
+    QVERIFY(selectedIds(overlap).isEmpty());
+    overlap.undo();
+    QCOMPARE(overlap.itemsAt({8, 8, 0, 0}), QList<LayerId>({top, center, bottom}));
+    QCOMPARE(overlap.renderToImage().pixelColor(8, 8), QColor(Qt::blue));
+    QCOMPARE(selectedIds(overlap), QList<LayerId>({top, bottom}));
+    overlap.redo();
+    QCOMPARE(overlap.renderToImage().pixelColor(8, 8), QColor(Qt::green));
+    QVERIFY(selectedIds(overlap).isEmpty());
 }
 
 void AnnotationModelTest::canvasGrowthIsAtomicAndPixelAligned()

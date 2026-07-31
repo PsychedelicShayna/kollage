@@ -312,7 +312,7 @@ void AnnotationDocument::clearAnnotations()
     d->history.setCanvasState(d->canvasState());
     d->tool->resetType();
     d->tool->resetNumber();
-    deselectItem();
+    d->setSelection({});
     if (result.undoListChanged) {
         Q_EMIT undoStackDepthChanged();
     }
@@ -359,9 +359,8 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         return;
     }
 
-    const auto selectedId = selectedItemWrapper->d->selectedItem.expired() ? LayerId{} : selectedItemWrapper->d->selectedItem.lock()->id;
-    const auto renderedLayer = [this, selectedId](const HistoryItem::const_shared_ptr &layer) {
-        return layer && layer->id == selectedId && tempItem ? HistoryItem::const_shared_ptr(tempItem) : layer;
+    const auto renderedLayer = [this](const HistoryItem::const_shared_ptr &layer) {
+        return this->renderedLayer(layer);
     };
 
     const bool hasHighlighter = std::any_of(layers.cbegin(), layers.cbegin() + endLayer, [&](const auto &layer) {
@@ -535,7 +534,7 @@ LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targe
         return {};
     }
     d->setRepaintRegion(item->renderRect());
-    d->selectedItemWrapper->d->setSelectedItem(d->history.layerStore().find(item->id));
+    d->setSelection({{item->id}, item->id});
     d->tool->setType(AnnotationTool::SelectTool);
     return item->id;
 }
@@ -561,7 +560,7 @@ HistoryItem::shared_ptr AnnotationDocumentPrivate::popCurrentItem()
     auto result = history.pop();
     if (result.item) {
         if (result.item == selectedItemWrapper->d->selectedItem.lock()) {
-            q->deselectItem();
+            setSelection({});
         }
         Q_EMIT q->undoStackDepthChanged();
         setRepaintRegion(result.item->renderRect());
@@ -581,6 +580,67 @@ HistoryItem::const_shared_ptr AnnotationDocumentPrivate::itemAt(const QRectF &re
     return hits.empty() ? nullptr : history.layerStore().find(hits.front());
 }
 
+HistoryItem::const_shared_ptr AnnotationDocumentPrivate::renderedLayer(const HistoryItem::const_shared_ptr &layer) const
+{
+    if (!layer) {
+        return {};
+    }
+    if (const auto it = groupTempItems.constFind(layer->id); it != groupTempItems.cend()) {
+        return *it;
+    }
+    if (layer->id == primaryId && tempItem) {
+        return tempItem;
+    }
+    return layer;
+}
+
+SelectionState AnnotationDocumentPrivate::selectionState() const
+{
+    return {selectedIds, primaryId};
+}
+
+void AnnotationDocumentPrivate::setSelection(const SelectionState &requested, bool updateHistory, bool force)
+{
+    SelectionState selection;
+    const auto &layers = history.layerStore().layers();
+    for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
+        const auto &layer = *it;
+        if (layer && requested.ids.contains(layer->id) && Traits::canBeVisible(layer->traits())) {
+            selection.ids.append(layer->id);
+        }
+    }
+    selection.primary = selection.ids.contains(requested.primary) ? requested.primary : selection.ids.value(0);
+    if (!force && selection == selectionState() && groupTempItems.isEmpty()) {
+        if (updateHistory) {
+            history.setSelectionState(selection);
+        }
+        return;
+    }
+
+    for (const auto &item : std::as_const(groupTempItems)) {
+        setRepaintRegion(item->renderRect());
+    }
+    groupTempItems.clear();
+    selectedItemWrapper->d->reset();
+    selectedIds = selection.ids;
+    primaryId = selection.primary;
+    if (const auto primary = history.layerStore().find(primaryId)) {
+        selectedItemWrapper->d->setSelectedItem(primary);
+    } else {
+        selectedItemWrapper->d->setSelectedItem(nullptr);
+    }
+    if (updateHistory) {
+        history.setSelectionState(selection);
+    }
+    Q_EMIT q->selectionChanged();
+    Q_EMIT q->selectionGeometryChanged();
+}
+
+void AnnotationDocumentPrivate::restoreHistorySelection()
+{
+    setSelection(history.selectionState(), false, true);
+}
+
 void AnnotationDocument::undo()
 {
     const auto currentItem = d->history.currentItem();
@@ -588,7 +648,6 @@ void AnnotationDocument::undo()
         return;
     }
     const bool wasModified = d->history.isModified();
-    const LayerId selectedId = selectedLayerId();
     d->setRepaintRegion(RepaintType::Annotations);
     if (!d->history.undo()) {
         return;
@@ -604,12 +663,7 @@ void AnnotationDocument::undo()
     } else if (canvasChanged) {
         d->setCanvas(canvas.rect, canvas.dpr);
     }
-    d->selectedItemWrapper->d->reset();
-    if (const auto selected = d->history.layerStore().find(selectedId)) {
-        d->selectedItemWrapper->d->setSelectedItem(selected);
-    } else {
-        deselectItem();
-    }
+    d->restoreHistorySelection();
     if (const auto text = std::get<Traits::Text::Opt>(currentItem->traits()); text && text->index() == Traits::Text::Number) {
         d->tool->setNumber(std::get<Traits::Text::Number>(text.value()));
     }
@@ -627,7 +681,6 @@ void AnnotationDocument::redo()
         return;
     }
     const bool wasModified = d->history.isModified();
-    const LayerId selectedId = selectedLayerId();
     d->setRepaintRegion(RepaintType::Annotations);
     if (!d->history.redo()) {
         return;
@@ -641,12 +694,7 @@ void AnnotationDocument::redo()
     } else if (canvasChanged) {
         d->setCanvas(canvas.rect, canvas.dpr);
     }
-    d->selectedItemWrapper->d->reset();
-    if (const auto selected = d->history.layerStore().find(selectedId)) {
-        d->selectedItemWrapper->d->setSelectedItem(selected);
-    } else {
-        deselectItem();
-    }
+    d->restoreHistorySelection();
     if (const auto text = std::get<Traits::Text::Opt>(nextItem->traits()); text && text->index() == Traits::Text::Number) {
         d->tool->setNumber(std::get<Traits::Text::Number>(text.value()) + 1);
     }
@@ -765,7 +813,7 @@ void AnnotationDocument::beginItem(const QPointF &point)
     auto newItem = std::make_shared<HistoryItem>(std::move(temp));
     d->setRepaintRegion(newItem->renderRect());
     d->history.beginLayer(newItem);
-    d->selectedItemWrapper->d->setSelectedItem(newItem);
+    d->setSelection({{newItem->id}, newItem->id});
 }
 
 void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions options)
@@ -932,27 +980,77 @@ void AnnotationDocument::finishItem()
 
 void AnnotationDocument::selectItem(const QRectF &rect)
 {
-    d->selectedItemWrapper->d->setSelectedItem(d->itemAt(rect));
+    const auto item = d->itemAt(rect);
+    selectLayer(item ? item->id : LayerId{});
+}
+
+void AnnotationDocument::toggleItemSelection(const QRectF &rect)
+{
+    d->selectedItemWrapper->commitChanges();
+    const auto item = d->itemAt(rect);
+    if (!item) {
+        return;
+    }
+    auto selection = d->selectionState();
+    if (selection.ids.removeOne(item->id)) {
+        if (selection.primary == item->id) {
+            selection.primary = selection.ids.value(0);
+        }
+    } else {
+        selection.ids.prepend(item->id);
+        selection.primary = item->id;
+    }
+    d->setSelection(selection);
+}
+
+void AnnotationDocument::selectItems(const QRectF &rect)
+{
+    d->selectedItemWrapper->commitChanges();
+    SelectionState selection;
+    QPainterPath target;
+    target.addRect(rect.normalized());
+    const auto &layers = d->history.layerStore().layers();
+    for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
+        const auto item = d->renderedLayer(*it);
+        if (item && item->visibleTraits() && Traits::interactivePath(item->traits()).intersects(target)) {
+            selection.ids.append(item->id);
+        }
+    }
+    selection.primary = selection.ids.value(0);
+    d->setSelection(selection);
 }
 
 void AnnotationDocument::deselectItem()
 {
-    d->selectedItemWrapper->d->setSelectedItem(nullptr);
+    d->selectedItemWrapper->commitChanges();
+    d->setSelection({});
 }
 
 void AnnotationDocument::deleteSelectedItem()
 {
-    const auto selectedItem = d->selectedItemWrapper->d->selectedItem.lock();
-    if (!selectedItem) {
+    d->selectedItemWrapper->commitChanges();
+    if (d->selectedIds.isEmpty()) {
         return;
     }
     const bool wasModified = d->history.isModified();
-    const auto result = d->history.removeLayer(selectedItem->id);
+    const auto before = d->selectionState();
+    HistoryTransaction transaction;
+    transaction.selectionBefore = before;
+    transaction.selectionAfter = SelectionState{};
+    transaction.item = d->history.layerStore().find(before.primary);
+    const auto &layers = d->history.layerStore().layers();
+    for (qsizetype index = layers.size() - 1; index >= 0; --index) {
+        const auto &layer = layers[index];
+        if (layer && before.ids.contains(layer->id)) {
+            d->setRepaintRegion(layer->renderRect());
+            transaction.deltas.append(RemoveLayer{*layer, index});
+        }
+    }
+    const auto result = d->history.commit(std::move(transaction));
     if (!result.undoListChanged) {
         return;
     }
-    d->setRepaintRegion(selectedItem->renderRect());
-    deselectItem();
+    d->restoreHistorySelection();
     Q_EMIT undoStackDepthChanged();
     if (result.redoListChanged) {
         Q_EMIT redoStackDepthChanged();
@@ -971,12 +1069,9 @@ QList<LayerId> AnnotationDocument::itemsAt(const QRectF &rect) const
         target.addEllipse(rect);
     }
 
-    const auto selectedId = selectedLayerId();
     const auto &layers = d->history.layerStore().layers();
     for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
-        const auto &layer = *it;
-        const auto rendered =
-            layer && layer->id == selectedId && d->tempItem ? HistoryItem::const_shared_ptr(d->tempItem) : HistoryItem::const_shared_ptr(layer);
+        const auto rendered = d->renderedLayer(*it);
         if (!rendered || !rendered->visibleTraits()) {
             continue;
         }
@@ -993,15 +1088,157 @@ QList<LayerId> AnnotationDocument::itemsAt(const QRectF &rect) const
     return precise.empty() ? forgiving : precise;
 }
 
+QVariantList AnnotationDocument::selectedLayerIds() const
+{
+    QVariantList result;
+    result.reserve(d->selectedIds.size());
+    for (const auto id : d->selectedIds) {
+        result.append(QVariant::fromValue(id));
+    }
+    return result;
+}
+
 LayerId AnnotationDocument::selectedLayerId() const
 {
-    const auto selected = d->selectedItemWrapper->d->selectedItem.lock();
-    return selected ? selected->id : LayerId{};
+    return d->primaryId;
+}
+
+LayerId AnnotationDocument::primaryLayerId() const
+{
+    return d->primaryId;
+}
+
+bool AnnotationDocument::hasMultipleSelection() const
+{
+    return d->selectedIds.size() > 1;
+}
+
+QRectF AnnotationDocument::selectionBounds() const
+{
+    QRectF bounds;
+    bool hasBounds = false;
+    for (const auto id : d->selectedIds) {
+        const auto item = d->renderedLayer(d->history.layerStore().find(id));
+        if (!item) {
+            continue;
+        }
+        const auto rect = Traits::interactivePath(item->traits()).boundingRect();
+        bounds = hasBounds ? bounds.united(rect) : rect;
+        hasBounds = true;
+    }
+    return bounds;
+}
+
+QRectF AnnotationDocument::selectionGeometryBounds() const
+{
+    QRectF bounds;
+    bool hasBounds = false;
+    for (const auto id : d->selectedIds) {
+        const auto item = d->renderedLayer(d->history.layerStore().find(id));
+        if (!item) {
+            continue;
+        }
+        const auto rect = Traits::geometryPath(item->traits()).boundingRect();
+        bounds = hasBounds ? bounds.united(rect) : rect;
+        hasBounds = true;
+    }
+    return bounds;
+}
+
+QPainterPath AnnotationDocument::selectionPath() const
+{
+    if (hasMultipleSelection()) {
+        QPainterPath path;
+        path.addRect(selectionBounds());
+        return path;
+    }
+    return d->selectedItemWrapper->mousePath();
 }
 
 void AnnotationDocument::selectLayer(LayerId id)
 {
-    d->selectedItemWrapper->d->setSelectedItem(d->history.layerStore().find(id));
+    d->selectedItemWrapper->commitChanges();
+    d->setSelection(id ? SelectionState{{id}, id} : SelectionState{});
+}
+
+void AnnotationDocument::applySelectionTransform(const QMatrix4x4 &matrix)
+{
+    if (matrix.isIdentity() || d->selectedIds.isEmpty()) {
+        return;
+    }
+    if (!hasMultipleSelection()) {
+        d->selectedItemWrapper->applyTransform(matrix);
+        Q_EMIT selectionGeometryChanged();
+        return;
+    }
+    if (d->groupTempItems.isEmpty()) {
+        for (const auto id : d->selectedIds) {
+            if (const auto layer = d->history.layerStore().find(id)) {
+                d->groupTempItems.insert(id, std::make_shared<HistoryItem>(*layer));
+            }
+        }
+    }
+
+    auto appliedTransform = matrix.toTransform();
+    if (appliedTransform.type() != QTransform::TxTranslate) {
+        const auto [ox, oy] = selectionGeometryBounds().center();
+        appliedTransform *= QTransform::fromTranslate(ox, oy);
+        appliedTransform.translate(-ox, -oy);
+    }
+    for (auto &item : d->groupTempItems) {
+        d->setRepaintRegion(item->renderRect());
+        if (appliedTransform.type() == QTransform::TxTranslate) {
+            Traits::transformTraits(appliedTransform, item->traits());
+        } else {
+            auto &path = std::get<Traits::Geometry::Opt>(item->traits())->path;
+            path = appliedTransform.map(path);
+            Traits::reInitTraits(item->traits());
+        }
+        d->setRepaintRegion(item->renderRect());
+    }
+    Q_EMIT selectionGeometryChanged();
+}
+
+bool AnnotationDocument::commitSelectionTransform()
+{
+    if (!hasMultipleSelection()) {
+        const auto committed = d->selectedItemWrapper->commitChanges();
+        if (committed) {
+            Q_EMIT selectionGeometryChanged();
+        }
+        return committed;
+    }
+    if (d->groupTempItems.isEmpty()) {
+        return false;
+    }
+
+    const bool wasModified = d->history.isModified();
+    const auto selection = d->selectionState();
+    HistoryTransaction transaction;
+    transaction.selectionBefore = selection;
+    transaction.selectionAfter = selection;
+    transaction.item = d->groupTempItems.value(selection.primary);
+    for (const auto id : d->selectedIds) {
+        const auto before = d->history.layerStore().find(id);
+        const auto after = d->groupTempItems.value(id);
+        if (before && after && before->traits() != after->traits()) {
+            transaction.deltas.append(UpdateLayer{*before, *after});
+        }
+    }
+    const auto result = d->history.commit(std::move(transaction));
+    if (!result.undoListChanged) {
+        d->groupTempItems.clear();
+        return false;
+    }
+    d->setSelection(selection, false, true);
+    Q_EMIT undoStackDepthChanged();
+    if (result.redoListChanged) {
+        Q_EMIT redoStackDepthChanged();
+    }
+    if (wasModified != d->history.isModified()) {
+        Q_EMIT modifiedChanged();
+    }
+    return true;
 }
 
 void AnnotationDocument::bringForward(LayerId id)
@@ -1185,6 +1422,7 @@ void SelectedItemWrapper::applyTransform(const QMatrix4x4 &matrix)
     Q_EMIT transformChanged();
     Q_EMIT geometryPathChanged();
     Q_EMIT mousePathChanged();
+    Q_EMIT d->document->selectionGeometryChanged();
 }
 
 bool SelectedItemWrapper::commitChanges()
