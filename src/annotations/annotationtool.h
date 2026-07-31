@@ -5,23 +5,23 @@
 
 #pragma once
 
+#include "kollage_export.h"
 #include <QColor>
 #include <QFont>
 #include <QObject>
 #include <qqmlregistration.h>
-#include "kquickimageeditor_export.h"
 
 class AnnotationToolPrivate;
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype AnnotationTool
  * \brief The data structure that controls the creation of the next item.
  *
  * From QML its parameter will be set by the app toolbars, and then drawing on the
  * screen with the mouse will lead to the creation of a new item based on those parameters.
  */
-class KQUICKIMAGEEDITOR_EXPORT AnnotationTool : public QObject
+class KOLLAGE_EXPORT AnnotationTool : public QObject
 {
     Q_OBJECT
     QML_ELEMENT

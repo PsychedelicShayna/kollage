@@ -8,6 +8,7 @@
 
 #include "annotationtool.h"
 
+#include "kollage_export.h"
 #include <QColor>
 #include <QFont>
 #include <QImage>
@@ -15,7 +16,6 @@
 #include <QObject>
 #include <QVariant>
 #include <qqmlregistration.h>
-#include "kquickimageeditor_export.h"
 
 class AnnotationDocumentPrivate;
 class SelectedItemWrapperPrivate;
@@ -25,7 +25,7 @@ class AnnotationViewport;
 class QPainter;
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype AnnotationDocument
  * \brief This class is used to render an image with annotations.
  *
@@ -37,7 +37,7 @@ class QPainter;
  *
  * There can be any amount of clients sharing the same AnnotationDocument.
  */
-class KQUICKIMAGEEDITOR_EXPORT AnnotationDocument : public QObject
+class KOLLAGE_EXPORT AnnotationDocument : public QObject
 {
     Q_OBJECT
     QML_ELEMENT
@@ -268,7 +268,7 @@ private:
 /*!
  * When the user selects an existing shape with the mouse, this wraps all the parameters of the associated item, so that they can be modified from QML
  */
-class KQUICKIMAGEEDITOR_EXPORT SelectedItemWrapper : public QObject
+class KOLLAGE_EXPORT SelectedItemWrapper : public QObject
 {
     Q_OBJECT
     QML_ELEMENT

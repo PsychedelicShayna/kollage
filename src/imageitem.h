@@ -11,7 +11,7 @@
 #include <QQuickPaintedItem>
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype ImageItem
  */
 class ImageItem : public QQuickPaintedItem

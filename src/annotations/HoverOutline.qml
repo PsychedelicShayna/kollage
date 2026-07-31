@@ -3,7 +3,7 @@
  */
 
 import QtQuick
-import org.kde.kquickimageeditor
+import org.kollage
 import 'private' as P
 
 Loader {

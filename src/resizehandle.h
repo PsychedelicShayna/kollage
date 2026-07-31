@@ -12,7 +12,7 @@
 class ResizeRectangle;
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype ResizeHandle
  */
 class ResizeHandle : public QQuickItem

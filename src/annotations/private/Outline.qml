@@ -4,7 +4,7 @@
 
 import QtQuick
 import QtQuick.Shapes
-import org.kde.kquickimageeditor
+import org.kollage
 
 Shape {
     id: root
