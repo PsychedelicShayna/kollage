@@ -7,7 +7,7 @@ import QtQuick
 import QtQuick.Shapes
 import QtQuick.Templates as T
 import org.kde.kirigami as Kirigami
-import org.kde.kquickimageeditor
+import org.kollage
 import 'private' as P
 
 AnimatedLoader {

@@ -21,7 +21,7 @@
 using namespace Qt::StringLiterals;
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype Utils
  */
 class Utils : public QObject
@@ -348,7 +348,7 @@ public:
         delta = documentTransform.inverted().map(delta);
         matrix.translate(delta.x(), delta.y());
         QTransform scaleTransform;
-        const auto radianZRotation = std::atan2(documentTransform(1,0), documentTransform(0,0));
+        const auto radianZRotation = std::atan2(documentTransform(1, 0), documentTransform(0, 0));
         scaleTransform.rotateRadians(radianZRotation);
         const auto rotatedScale = scaleTransform.map(QPointF(xScale, yScale));
         matrix.scale(rotatedScale.x(), rotatedScale.y());

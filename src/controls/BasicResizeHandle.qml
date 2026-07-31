@@ -7,9 +7,9 @@
 import QtQuick
 
 import org.kde.kirigami as Kirigami
-import org.kde.kquickimageeditor as KQuickImageEditor
+import org.kollage as Kollage
 
-KQuickImageEditor.ResizeHandle {
+Kollage.ResizeHandle {
     width: Kirigami.Settings.isMobile ? 20 : 10
     height: width
     Kirigami.ShadowedRectangle {

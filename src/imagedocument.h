@@ -15,7 +15,7 @@
 #include "commands/undocommand.h"
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype ImageDocument
  * \brief An ImageDocument is the base class of the ImageEditor.
  *
@@ -24,7 +24,7 @@
  * for this task.
  *
  * \qml
- * KQuickImageEditor.ImageDocument {
+ * Kollage.ImageDocument {
  *    id: imageDocument
  *    path: myModel.image
  * }
@@ -34,7 +34,7 @@
  *    onTriggered: imageDocument.rotate(-90);
  * }
  *
- * KQuickImageEditor.ImageItem {
+ * Kollage.ImageItem {
  *     image: imageDocument.image
  * }
  * \endqml

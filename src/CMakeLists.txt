@@ -2,15 +2,15 @@
 # SPDX-FileCopyrightText: 2025 Noah Davis <noahadvs@gmail.com>
 # SPDX-License-Identifier: BSD-2-Clause
 
-add_library(KQuickImageEditor)
-ecm_generate_qdoc(KQuickImageEditor kquickimageeditor.qdocconf)
+add_library(Kollage)
+ecm_generate_qdoc(Kollage kollage.qdocconf)
 
-ecm_add_qml_module(KQuickImageEditor
-    URI "org.kde.kquickimageeditor"
-    CLASS_NAME KQuickImageEditorPlugin
+ecm_add_qml_module(Kollage
+    URI "org.kollage"
+    CLASS_NAME KollagePlugin
     VERSION 1.0
     GENERATE_PLUGIN_SOURCE
-    INSTALLED_PLUGIN_TARGET KQuickImageEditorPlugin
+    INSTALLED_PLUGIN_TARGET KollagePlugin
     DEPENDENCIES
         "QtQuick"
         "QtQuick.Controls"
@@ -20,17 +20,17 @@ ecm_add_qml_module(KQuickImageEditor
         "org.kde.kirigami"
 )
 
-ecm_generate_export_header(KQuickImageEditor
+ecm_generate_export_header(Kollage
     VERSION ${PROJECT_VERSION}
-    BASE_NAME KQuickImageEditor
+    BASE_NAME Kollage
 )
-set_target_properties(KQuickImageEditor PROPERTIES
+set_target_properties(Kollage PROPERTIES
     VERSION     ${PROJECT_VERSION}
     SOVERSION   1
-    EXPORT_NAME KQuickImageEditor
+    EXPORT_NAME Kollage
 )
 
-kconfig_target_kcfg_file(KQuickImageEditor
+kconfig_target_kcfg_file(Kollage
     FILE annotationconfig.kcfg
     CLASS_NAME AnnotationConfig
     DEFAULT_VALUE_GETTERS
@@ -41,7 +41,7 @@ kconfig_target_kcfg_file(KQuickImageEditor
     SINGLETON
 )
 
-target_sources(KQuickImageEditor PRIVATE
+target_sources(Kollage PRIVATE
     annotations/annotationdocument.cpp
     annotations/annotationdocument.h
     annotations/annotationdocument_p.h
@@ -79,7 +79,7 @@ target_sources(KQuickImageEditor PRIVATE
     imagedocument.h
 )
 
-ecm_target_qml_sources(KQuickImageEditor SOURCES
+ecm_target_qml_sources(Kollage SOURCES
     annotations/AnnotationSelectionTool.qml
     annotations/CropTool.qml
     annotations/HoverOutline.qml
@@ -92,7 +92,7 @@ ecm_target_qml_sources(KQuickImageEditor SOURCES
     controls/SelectionTool.qml
 )
 
-ecm_target_qml_sources(KQuickImageEditor PRIVATE PATH private SOURCES
+ecm_target_qml_sources(Kollage PRIVATE PATH private SOURCES
     annotations/private/AnimatedLoader.qml
     annotations/private/DashedOutline.qml
     annotations/private/Handle.qml
@@ -100,8 +100,8 @@ ecm_target_qml_sources(KQuickImageEditor PRIVATE PATH private SOURCES
     annotations/private/TextContextMenu.qml
 )
 
-kde_target_enable_exceptions(KQuickImageEditor PRIVATE)
-target_link_libraries(KQuickImageEditor
+kde_target_enable_exceptions(Kollage PRIVATE)
+target_link_libraries(Kollage
     PUBLIC
     Qt6::Core
     Qt6::Quick
@@ -113,34 +113,34 @@ target_link_libraries(KQuickImageEditor
     hwy::hwy
 )
 
-target_include_directories(KQuickImageEditor PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/annotations>")
-target_include_directories(KQuickImageEditor INTERFACE "$<INSTALL_INTERFACE:${KQuickImageEditor_INSTALL_INCLUDEDIR}>")
+target_include_directories(Kollage PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/annotations>")
+target_include_directories(Kollage INTERFACE "$<INSTALL_INTERFACE:${Kollage_INSTALL_INCLUDEDIR}>")
 
-ecm_finalize_qml_module(KQuickImageEditor DESTINATION ${KDE_INSTALL_QMLDIR} EXPORT KQuickImageEditorTargets)
+ecm_finalize_qml_module(Kollage DESTINATION ${KDE_INSTALL_QMLDIR} EXPORT KollageTargets)
 
-ecm_generate_headers(KQuickImageEditor_FORWARDING_HEADERS
+ecm_generate_headers(Kollage_FORWARDING_HEADERS
     HEADER_NAMES
         AnnotationDocument
         AnnotationTool
         AnnotationViewport
-    PREFIX KQuickImageEditor
-    REQUIRED_HEADERS KQuickImageEditor_HEADERS
+    PREFIX Kollage
+    REQUIRED_HEADERS Kollage_HEADERS
     RELATIVE annotations
 )
 
 include(ECMGeneratePriFile)
-ecm_generate_pri_file(BASE_NAME KQuickImageEditor LIB_NAME KQuickImageEditor DEPS "core qml quick" FILENAME_VAR PRI_FILENAME )
+ecm_generate_pri_file(BASE_NAME Kollage LIB_NAME Kollage DEPS "core qml quick" FILENAME_VAR PRI_FILENAME )
 
-install(TARGETS KQuickImageEditor EXPORT KQuickImageEditorTargets ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
-install(FILES ${KQuickImageEditor_FORWARDING_HEADERS}
-    DESTINATION ${KQuickImageEditor_INSTALL_INCLUDEDIR}/KQuickImageEditor
+install(TARGETS Kollage EXPORT KollageTargets ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
+install(FILES ${Kollage_FORWARDING_HEADERS}
+    DESTINATION ${Kollage_INSTALL_INCLUDEDIR}/Kollage
     COMPONENT Devel
 )
 install(
     FILES
-        ${KQuickImageEditor_HEADERS}
-        ${CMAKE_CURRENT_BINARY_DIR}/kquickimageeditor_export.h
-    DESTINATION ${KQuickImageEditor_INSTALL_INCLUDEDIR}/kquickimageeditor
+        ${Kollage_HEADERS}
+        ${CMAKE_CURRENT_BINARY_DIR}/kollage_export.h
+    DESTINATION ${Kollage_INSTALL_INCLUDEDIR}/kollage
     COMPONENT Devel
 )
 install(FILES ${PRI_FILENAME} DESTINATION ${ECM_MKSPECS_INSTALL_DIR})

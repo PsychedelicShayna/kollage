@@ -10,6 +10,6 @@ find_dependency(Qt6Quick @REQUIRED_QT_VERSION@)
 
 # Any changes in this ".cmake" file will be overwritten by CMake, the source is the ".cmake.in" file.
 
-set(KQuickImageEditor_INSTALL_PREFIX "@PACKAGE_CMAKE_INSTALL_PREFIX@")
-include("${CMAKE_CURRENT_LIST_DIR}/KQuickImageEditorTargets.cmake")
+set(Kollage_INSTALL_PREFIX "@PACKAGE_CMAKE_INSTALL_PREFIX@")
+include("${CMAKE_CURRENT_LIST_DIR}/KollageTargets.cmake")
 @PACKAGE_INCLUDE_QCHTARGETS@

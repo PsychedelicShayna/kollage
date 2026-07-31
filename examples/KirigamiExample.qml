@@ -10,7 +10,7 @@ import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import QtQuick.Dialogs
-import org.kde.kquickimageeditor as KQuickImageEditor
+import org.kollage as Kollage
 
 Kirigami.ApplicationWindow {
     id: root
@@ -267,7 +267,7 @@ Kirigami.ApplicationWindow {
                 Component.onCompleted: visible = false
             }
 
-            KQuickImageEditor.ImageItem {
+            Kollage.ImageItem {
                 id: editImage
                 readonly property real ratioX: editImage.paintedWidth / editImage.nativeWidth;
                 readonly property real ratioY: editImage.paintedHeight / editImage.nativeHeight;
@@ -275,7 +275,7 @@ Kirigami.ApplicationWindow {
                 // Assigning this to the contentItem and setting the padding causes weird positioning issues
                 anchors.fill: parent
                 anchors.margins: Kirigami.Units.gridUnit
-                fillMode: KQuickImageEditor.ImageItem.PreserveAspectFit
+                fillMode: Kollage.ImageItem.PreserveAspectFit
                 image: imageDoc.image
 
                 Shortcut {
@@ -293,19 +293,19 @@ Kirigami.ApplicationWindow {
                     onActivated: saveAsAction.trigger();
                 }
 
-                KQuickImageEditor.ImageDocument {
+                Kollage.ImageDocument {
                     id: imageDoc
                     path: rootEditorView.imagePath
                 }
 
-                KQuickImageEditor.SelectionTool {
+                Kollage.SelectionTool {
                     id: selectionTool
                     visible: rootEditorView.resizing
                     width: editImage.paintedWidth
                     height: editImage.paintedHeight
                     x: editImage.horizontalPadding
                     y: editImage.verticalPadding
-                    KQuickImageEditor.CropBackground {
+                    Kollage.CropBackground {
                         anchors.fill: parent
                         z: -1
                         insideX: selectionTool.selectionX

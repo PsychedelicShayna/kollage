@@ -6,24 +6,24 @@
 #pragma once
 
 #include "annotationdocument.h"
+#include "kollage_export.h"
 #include <QMatrix4x4>
 #include <QPainterPath>
 #include <QQuickItem>
 #include <qqmlregistration.h>
-#include "kquickimageeditor_export.h"
 
 class AnnotationViewportPrivate;
 class QPainter;
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype AnnotationViewport
  * \brief A QML item which paints its correspondent AnnotationDocument or a sub-part of it,
  * depending from viewportRect and zoom.
  *
  * This also manages all the input for adding the annotations.
  */
-class KQUICKIMAGEEDITOR_EXPORT AnnotationViewport : public QQuickItem
+class KOLLAGE_EXPORT AnnotationViewport : public QQuickItem
 {
     Q_OBJECT
     QML_ELEMENT

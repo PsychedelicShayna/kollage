@@ -1,5 +1,5 @@
 import QtQuick
-import org.kde.kquickimageeditor
+import org.kollage
 
 AnnotationEditor {
     id: root
