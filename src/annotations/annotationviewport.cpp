@@ -29,14 +29,24 @@ public:
     bool isHovered = false;
     bool isPressed = false;
     bool allowDraggingSelection = false;
+    bool middleSelecting = false;
+    bool ignoreLeftReleaseAfterMiddleInterrupt = false;
     bool acceptKeyReleaseEvents = false;
     QPainterPath hoveredMousePath;
     bool repaintBaseImage = true;
     bool repaintAnnotations = true;
+    QList<LayerId> overlapCycleStack;
+    LayerId overlapCycleSelection = 0;
+    int overlapCycleIndex = -1;
+    int overlapCycleCurrent = 0;
+    int overlapCycleTotal = 0;
+    quint64 contentGeneration = 0;
+    quint64 overlapCycleGeneration = 0;
 
     AnnotationViewportPrivate(AnnotationViewport *q)
         : q(q)
-    {}
+    {
+    }
 
     QPointF inputOffset() const;
     bool shouldIgnoreInput() const;
@@ -47,6 +57,8 @@ public:
     void setAnyPressed();
     void setHoveredMousePath(const QPainterPath &path);
     void setCursorForToolType();
+    void resetOverlapCycle();
+    void setOverlapCycleFeedback(int current, int total);
 };
 
 QPointF AnnotationViewportPrivate::inputOffset() const
@@ -87,7 +99,7 @@ AnnotationViewport::AnnotationViewport(QQuickItem *parent)
     s_viewportInstances.append(this);
     setFlags({ItemIsFocusScope, ItemHasContents, ItemIsViewport, ItemObservesViewport});
     setAcceptHoverEvents(true);
-    setAcceptedMouseButtons(Qt::LeftButton);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton);
 }
 
 AnnotationViewport::~AnnotationViewport() noexcept
@@ -129,6 +141,7 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
     }
 
     d->document = doc;
+    d->resetOverlapCycle();
     auto repaint = [this](AnnotationDocument::RepaintTypes types) {
         using RepaintType = AnnotationDocument::RepaintType;
         if (types.testFlag(RepaintType::BaseImage)) {
@@ -136,6 +149,7 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
         }
         if (types.testFlag(RepaintType::Annotations)) {
             d->repaintAnnotations = true;
+            ++d->contentGeneration;
         }
         update();
     };
@@ -255,6 +269,35 @@ void AnnotationViewportPrivate::setHoveredMousePath(const QPainterPath &path)
     Q_EMIT q->hoveredMousePathChanged();
 }
 
+int AnnotationViewport::overlapCycleCurrent() const
+{
+    return d->overlapCycleCurrent;
+}
+
+int AnnotationViewport::overlapCycleTotal() const
+{
+    return d->overlapCycleTotal;
+}
+
+void AnnotationViewportPrivate::setOverlapCycleFeedback(int current, int total)
+{
+    if (overlapCycleCurrent == current && overlapCycleTotal == total) {
+        return;
+    }
+    overlapCycleCurrent = current;
+    overlapCycleTotal = total;
+    Q_EMIT q->overlapCycleFeedbackChanged();
+}
+
+void AnnotationViewportPrivate::resetOverlapCycle()
+{
+    overlapCycleStack.clear();
+    overlapCycleSelection = 0;
+    overlapCycleIndex = -1;
+    overlapCycleGeneration = contentGeneration;
+    setOverlapCycleFeedback(0, 0);
+}
+
 void AnnotationViewport::hoverEnterEvent(QHoverEvent *event)
 {
     if (d->shouldIgnoreInput()) {
@@ -317,7 +360,17 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
     transform.translate(dx, dy);
     d->lastDocumentPressPos = transform.map(pressPos);
 
-    if (toolType == AnnotationTool::SelectTool) {
+    const bool middlePress = event->button() == Qt::MiddleButton;
+    if (middlePress || toolType == AnnotationTool::SelectTool) {
+        if (middlePress) {
+            if (d->document->d->history.pendingItem()) {
+                d->document->d->popCurrentItem();
+            } else {
+                wrapper->commitChanges();
+            }
+            d->middleSelecting = true;
+            d->ignoreLeftReleaseAfterMiddleInterrupt = event->buttons().testFlag(Qt::LeftButton);
+        }
         auto margin = 4;
         QRectF forgivingRect{pressPos, QSizeF{0, 0}};
         forgivingRect.adjust(-margin, -margin, margin, margin);
@@ -327,7 +380,7 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
         d->document->beginItem(d->lastDocumentPressPos);
     }
 
-    d->allowDraggingSelection = toolType == AnnotationTool::SelectTool && wrapper->hasSelection();
+    d->allowDraggingSelection = (middlePress || toolType == AnnotationTool::SelectTool) && wrapper->hasSelection();
 
     d->setHoveredMousePath({});
     d->setPressPosition(pressPos);
@@ -348,7 +401,7 @@ void AnnotationViewport::mouseMoveEvent(QMouseEvent *event)
     auto [dx, dy] = d->inputOffset();
     transform.translate(dx, dy);
     auto wrapper = d->document->selectedItemWrapper();
-    if (tool->type() == AnnotationTool::SelectTool && wrapper->hasSelection() && d->allowDraggingSelection) {
+    if ((d->middleSelecting || tool->type() == AnnotationTool::SelectTool) && wrapper->hasSelection() && d->allowDraggingSelection) {
         auto documentMousePos = transform.map(mousePos);
         auto delta = wrapper->d->transform.inverted().map(documentMousePos - d->lastDocumentPressPos);
         QMatrix4x4 matrix;
@@ -378,6 +431,23 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
 
+    if (event->button() == Qt::MiddleButton && d->middleSelecting) {
+        auto wrapper = d->document->selectedItemWrapper();
+        if (wrapper->hasSelection()) {
+            wrapper->commitChanges();
+        }
+        d->middleSelecting = false;
+        d->allowDraggingSelection = false;
+        d->setPressed(false);
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton && d->ignoreLeftReleaseAfterMiddleInterrupt) {
+        d->ignoreLeftReleaseAfterMiddleInterrupt = false;
+        event->accept();
+        return;
+    }
+
     d->document->finishItem();
 
     auto toolType = d->document->tool()->type();
@@ -393,6 +463,47 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
     }
 
     d->setPressed(false);
+    event->accept();
+}
+
+void AnnotationViewport::wheelEvent(QWheelEvent *event)
+{
+    if (d->shouldIgnoreInput() || !event->modifiers().testFlag(Qt::ControlModifier) || event->angleDelta().y() == 0) {
+        QQuickItem::wheelEvent(event);
+        return;
+    }
+
+    const auto position = Utils::dprRound(event->position(), window()->devicePixelRatio());
+    auto transform = d->document->d->inputTransform;
+    auto [dx, dy] = d->inputOffset();
+    transform.translate(dx, dy);
+    QRectF forgivingRect{position, QSizeF{0, 0}};
+    forgivingRect.adjust(-4, -4, 4, 4);
+    const auto hits = d->document->itemsAt(transform.mapRect(forgivingRect));
+    if (hits.size() < 2) {
+        d->resetOverlapCycle();
+        QQuickItem::wheelEvent(event);
+        return;
+    }
+
+    const auto selected = d->document->selectedLayerId();
+    const bool continuing = hits == d->overlapCycleStack && selected == d->overlapCycleSelection && d->overlapCycleGeneration == d->contentGeneration;
+    if (!continuing) {
+        d->overlapCycleStack = hits;
+        d->overlapCycleIndex = hits.indexOf(selected);
+    }
+
+    const int step = event->angleDelta().y() < 0 ? 1 : -1;
+    if (d->overlapCycleIndex < 0) {
+        d->overlapCycleIndex = step > 0 ? 0 : hits.size() - 1;
+    } else {
+        d->overlapCycleIndex = (d->overlapCycleIndex + step + hits.size()) % hits.size();
+    }
+
+    d->document->selectLayer(hits[d->overlapCycleIndex]);
+    d->overlapCycleSelection = hits[d->overlapCycleIndex];
+    d->overlapCycleGeneration = d->contentGeneration;
+    d->setOverlapCycleFeedback(d->overlapCycleIndex + 1, hits.size());
     event->accept();
 }
 

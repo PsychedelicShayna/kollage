@@ -126,6 +126,7 @@ ecm_generate_headers(Kollage_FORWARDING_HEADERS
         AnnotationTool
         AnnotationViewport
         LayerStore
+        Traits
     PREFIX Kollage
     REQUIRED_HEADERS Kollage_HEADERS
     RELATIVE annotations

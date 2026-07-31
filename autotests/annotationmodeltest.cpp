@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "../src/annotations/annotationdocument.h"
+#include "../src/annotations/annotationviewport.h"
 #include "../src/annotations/history.h"
 
+#include <QGuiApplication>
+#include <QQuickWindow>
 #include <QTest>
 
 class AnnotationModelTest : public QObject
@@ -17,6 +20,8 @@ private Q_SLOTS:
     void renderingAndHitTestingShareOrder();
     void canvasMetadataSurvivesLayerCreation();
     void effectsSampleLowerLayers();
+    void middleDragIsTransientSelect();
+    void controlWheelCyclesOverlapStacks();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -38,6 +43,33 @@ static LayerId drawRectangle(AnnotationDocument &document, const QRectF &rect, c
     document.continueItem(rect.bottomRight());
     document.finishItem();
     return document.selectedLayerId();
+}
+
+class TestViewport : public AnnotationViewport
+{
+public:
+    using AnnotationViewport::mouseMoveEvent;
+    using AnnotationViewport::mousePressEvent;
+    using AnnotationViewport::mouseReleaseEvent;
+    using AnnotationViewport::wheelEvent;
+};
+
+static void sendMouse(TestViewport &viewport, QEvent::Type type, const QPointF &position, Qt::MouseButton button, Qt::MouseButtons buttons)
+{
+    QMouseEvent event(type, position, position, button, buttons, Qt::NoModifier);
+    if (type == QEvent::MouseButtonPress) {
+        viewport.mousePressEvent(&event);
+    } else if (type == QEvent::MouseMove) {
+        viewport.mouseMoveEvent(&event);
+    } else {
+        viewport.mouseReleaseEvent(&event);
+    }
+}
+
+static void sendControlWheel(TestViewport &viewport, const QPointF &position, int angleDelta)
+{
+    QWheelEvent event(position, position, {}, {0, angleDelta}, Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+    viewport.wheelEvent(&event);
 }
 
 void AnnotationModelTest::transactionsPreserveStableLayers()
@@ -200,6 +232,86 @@ void AnnotationModelTest::effectsSampleLowerLayers()
     }
 }
 
-QTEST_GUILESS_MAIN(AnnotationModelTest)
+void AnnotationModelTest::middleDragIsTransientSelect()
+{
+    AnnotationDocument document;
+    QImage base(40, 40, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const LayerId layerId = drawRectangle(document, {4, 4, 12, 12}, Qt::red);
+    document.tool()->setType(AnnotationTool::ArrowTool);
+    document.beginItem({25, 25});
+    document.continueItem({30, 30});
+    QCOMPARE(document.undoStackDepth(), 1);
+
+    QQuickWindow window;
+    TestViewport viewport;
+    viewport.setParentItem(window.contentItem());
+    viewport.setSize({40, 40});
+    viewport.setViewportRect({0, 0, 40, 40});
+    viewport.setDocument(&document);
+
+    sendMouse(viewport, QEvent::MouseButtonPress, {8, 8}, Qt::MiddleButton, Qt::MiddleButton);
+    QCOMPARE(document.selectedLayerId(), layerId);
+    QCOMPARE(document.tool()->type(), AnnotationTool::ArrowTool);
+    QCOMPARE(document.undoStackDepth(), 1);
+    sendMouse(viewport, QEvent::MouseMove, {16, 16}, Qt::NoButton, Qt::MiddleButton);
+    sendMouse(viewport, QEvent::MouseButtonRelease, {16, 16}, Qt::MiddleButton, Qt::NoButton);
+
+    QCOMPARE(document.tool()->type(), AnnotationTool::ArrowTool);
+    QCOMPARE(document.undoStackDepth(), 2);
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::transparent));
+    QCOMPARE(document.renderToImage().pixelColor(16, 16), QColor(Qt::red));
+
+    document.deselectItem();
+    sendMouse(viewport, QEvent::MouseButtonPress, {35, 35}, Qt::MiddleButton, Qt::MiddleButton);
+    sendMouse(viewport, QEvent::MouseButtonRelease, {35, 35}, Qt::MiddleButton, Qt::NoButton);
+    QCOMPARE(document.selectedLayerId(), LayerId{});
+    QCOMPARE(document.undoStackDepth(), 2);
+}
+
+void AnnotationModelTest::controlWheelCyclesOverlapStacks()
+{
+    AnnotationDocument document;
+    QImage base(64, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const LayerId leftBottom = drawRectangle(document, {2, 2, 16, 16}, Qt::red);
+    const LayerId leftTop = drawRectangle(document, {2, 2, 16, 16}, Qt::blue);
+    const LayerId rightBottom = drawRectangle(document, {34, 2, 16, 16}, Qt::green);
+    const LayerId rightTop = drawRectangle(document, {34, 2, 16, 16}, Qt::yellow);
+
+    QQuickWindow window;
+    TestViewport viewport;
+    viewport.setParentItem(window.contentItem());
+    viewport.setSize({64, 32});
+    viewport.setViewportRect({0, 0, 64, 32});
+    viewport.setDocument(&document);
+    document.selectLayer(leftTop);
+
+    sendControlWheel(viewport, {10, 10}, -120);
+    QCOMPARE(document.selectedLayerId(), leftBottom);
+    QCOMPARE(viewport.overlapCycleCurrent(), 2);
+    QCOMPARE(viewport.overlapCycleTotal(), 2);
+    sendControlWheel(viewport, {10, 10}, -120);
+    QCOMPARE(document.selectedLayerId(), leftTop);
+    QCOMPARE(viewport.overlapCycleCurrent(), 1);
+    sendControlWheel(viewport, {10, 10}, 120);
+    QCOMPARE(document.selectedLayerId(), leftBottom);
+
+    sendControlWheel(viewport, {42, 10}, -120);
+    QCOMPARE(document.selectedLayerId(), rightTop);
+    QCOMPARE(viewport.overlapCycleCurrent(), 1);
+    QCOMPARE(viewport.overlapCycleTotal(), 2);
+    sendControlWheel(viewport, {42, 10}, -120);
+    QCOMPARE(document.selectedLayerId(), rightBottom);
+}
+
+int main(int argc, char **argv)
+{
+    QGuiApplication application(argc, argv);
+    AnnotationModelTest test;
+    return QTest::qExec(&test, argc, argv);
+}
 
 #include "annotationmodeltest.moc"
