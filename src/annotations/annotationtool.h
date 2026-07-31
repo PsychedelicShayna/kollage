@@ -99,6 +99,7 @@ public:
      * \value PixelateTool
      * \value TextTool
      * \value NumberTool
+     * \value ImageTool
      * \value NTools
      */
     enum Tool {
@@ -117,6 +118,7 @@ public:
         PixelateTool,
         TextTool,
         NumberTool,
+        ImageTool,
         NTools,
     };
     Q_ENUM(Tool)
