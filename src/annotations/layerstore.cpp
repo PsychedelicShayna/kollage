@@ -162,6 +162,17 @@ LayerModel::LayerModel(AnnotationDocument *document)
             Q_EMIT dataChanged(index(0), index(rowCount() - 1), {SelectedRole, PrimaryRole});
         }
     });
+    connect(document, &AnnotationDocument::layersAboutToReset, this, [this] {
+        beginResetModel();
+    });
+    connect(document, &AnnotationDocument::layersReset, this, [this] {
+        endResetModel();
+    });
+    connect(document, &AnnotationDocument::layerLocksChanged, this, [this] {
+        if (rowCount() > 0) {
+            Q_EMIT dataChanged(index(0), index(rowCount() - 1), {LayerLockedRole, ContentLockedRole, PropertyLockedRole});
+        }
+    });
 }
 
 int LayerModel::rowCount(const QModelIndex &parent) const
@@ -193,6 +204,12 @@ QVariant LayerModel::data(const QModelIndex &index, int role) const
         return m_document->d->selectedIds.contains(layer->id);
     case PrimaryRole:
         return m_document->d->primaryId == layer->id;
+    case LayerLockedRole:
+        return layer->layerLocked || zIndex == 0;
+    case ContentLockedRole:
+        return layer->contentLocked;
+    case PropertyLockedRole:
+        return layer->propertyLocked;
     default:
         return {};
     }
@@ -207,5 +224,8 @@ QHash<int, QByteArray> LayerModel::roleNames() const
         {ZIndexRole, "zIndex"},
         {SelectedRole, "selected"},
         {PrimaryRole, "primary"},
+        {LayerLockedRole, "layerLocked"},
+        {ContentLockedRole, "contentLocked"},
+        {PropertyLockedRole, "propertyLocked"},
     };
 }

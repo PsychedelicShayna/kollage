@@ -653,7 +653,7 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
 
     auto baseImageNode = node->baseImageNode();
     if (!baseImageNode->texture() || d->repaintBaseImage) {
-        baseImageNode->setTexture(window->createTextureFromImage(getImage(d->document->canvasBaseImage())));
+        baseImageNode->setTexture(window->createTextureFromImage(getImage(d->document->canvasBackgroundImage())));
         d->repaintBaseImage = false;
     }
 

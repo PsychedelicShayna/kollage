@@ -152,21 +152,12 @@ void AnnotationDocumentPrivate::setCanvas(const QRectF &rect, qreal dpr, const s
         Q_EMIT q->transformChanged();
     }
     // Reset image cache
-    baseImageCache = [this]() -> QImage {
+    backgroundImage = [this]() -> QImage {
         auto image = defaultImage(imageSize, imageDpr);
         if (image.isNull()) {
             return {};
         }
         image.fill(canvasBackground);
-        if (baseImage.isNull()) {
-            return image;
-        }
-
-        const auto transformed = transform.isIdentity() ? baseImage : baseImage.transformed(transform.toTransform(), Qt::SmoothTransformation);
-        const auto transformedRect = transform.mapRect(deviceIndependentRect(baseImage));
-        QPainter painter(&image);
-        painter.drawImage(transformedRect.topLeft() - canvasRect.topLeft(), transformed);
-        painter.end();
         return image;
     }();
     annotationsImage = defaultImage(imageSize, imageDpr);
@@ -202,6 +193,26 @@ bool AnnotationDocumentPrivate::canAllocateCanvas(const CanvasState &state) cons
     return !size.isEmpty() && !defaultImage(size, state.dpr).isNull();
 }
 
+void AnnotationDocumentPrivate::insertBaseLayer(const QImage &image, const QRectF &rect)
+{
+    auto layer = std::make_shared<HistoryItem>();
+    layer->id = history.allocateLayerId();
+    layer->kind = LayerKind::Image;
+    // The screenshot arrives guarded: it cannot be deleted, drawn into or moved until unlocked.
+    layer->layerLocked = true;
+    layer->contentLocked = true;
+    layer->propertyLocked = true;
+    QPainterPath path;
+    path.addRect(rect);
+    std::get<Traits::Geometry::Opt>(layer->traits()).emplace(path);
+    std::get<Traits::Interactive::Opt>(layer->traits()).emplace();
+    std::get<Traits::Visual::Opt>(layer->traits()).emplace();
+    std::get<Traits::Image::Opt>(layer->traits()).emplace(image);
+    Traits::initOptTuple(layer->traits());
+    history.layerStore().insert(0, layer);
+    setRepaintRegion(AnnotationDocument::RepaintType::All);
+}
+
 QSizeF AnnotationDocument::imageSize() const
 {
     return d->imageSize;
@@ -212,24 +223,37 @@ qreal AnnotationDocument::imageDpr() const
     return d->imageDpr;
 }
 
-QImage AnnotationDocument::baseImage() const
+QImage AnnotationDocument::canvasBackgroundImage() const
 {
-    return d->baseImage;
-}
-
-QImage AnnotationDocument::canvasBaseImage() const
-{
-    return d->baseImageCache.isNull() ? d->baseImage : d->baseImageCache;
+    return d->backgroundImage;
 }
 
 void AnnotationDocument::setBaseImage(const QImage &image)
 {
-    if (d->baseImage.cacheKey() == image.cacheKey()) {
-        return;
+    // The base image is an ordinary layer sitting on the canvas, so replacing it
+    // means replacing the document: canvas geometry plus a fresh layer stack.
+    const auto depthsBefore = std::pair{d->history.undoDepth(), d->history.redoDepth()};
+    Q_EMIT layersAboutToReset();
+    d->history.clearLists();
+    d->setSelection({});
+    d->setTransform({});
+    if (image.isNull()) {
+        d->setCanvas({}, 1, QTransform{});
+    } else {
+        const auto rect = deviceIndependentRect(image);
+        d->setCanvas(rect, image.devicePixelRatio(), QTransform{});
     }
-    d->baseImage = image;
-    d->setCanvas(deviceIndependentRect(d->baseImage), d->baseImage.devicePixelRatio(), QTransform{});
     d->history.setCanvasState(d->canvasState());
+    if (!image.isNull()) {
+        d->insertBaseLayer(image, deviceIndependentRect(image));
+    }
+    Q_EMIT layersReset();
+    if (depthsBefore.first != d->history.undoDepth()) {
+        Q_EMIT undoStackDepthChanged();
+    }
+    if (depthsBefore.second != d->history.redoDepth()) {
+        Q_EMIT redoStackDepthChanged();
+    }
 }
 
 void AnnotationDocument::setCanvasBackground(const QColor &background)
@@ -400,7 +424,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         }
         const auto oldTransform = painter->transform();
         painter->setTransform({});
-        paintImageView(painter, q->canvasBaseImage());
+        paintImageView(painter, q->canvasBackgroundImage());
         painter->setTransform(oldTransform);
         if (hadClip) {
             painter->setClipRegion(oldClip);
@@ -523,7 +547,7 @@ QImage AnnotationDocument::annotationsImage() const
 
 QImage AnnotationDocument::renderToImage() const
 {
-    auto image = canvasBaseImage();
+    auto image = canvasBackgroundImage();
     QPainter painter(&image);
     d->paintImageView(&painter, annotationsImage());
     painter.end();
@@ -562,7 +586,7 @@ LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targe
 
 QImage AnnotationDocumentPrivate::rangeImage(qsizetype endLayer) const
 {
-    auto image = q->canvasBaseImage();
+    auto image = q->canvasBackgroundImage();
     QPainter painter(&image);
     painter.setTransform(renderTransform.toTransform());
     paintAnnotations(&painter, canvasRect.toAlignedRect(), endLayer);
@@ -739,16 +763,32 @@ void AnnotationDocument::beginItem(const QPointF &point)
 
     d->autoJoinTargetId = 0;
     if (d->autoJoinEnabled) {
-        const auto target = d->selectedIds.size() == 1 ? d->history.layerStore().find(d->selectedIds.front()) : nullptr;
-        const auto targetKind = target ? target->kind : LayerKind::Blur;
+        const auto acceptsContent = [](const HistoryItem::shared_ptr &layer) {
+            return layer && !layer->contentLocked && layer->kind != LayerKind::Blur && layer->kind != LayerKind::Pixelate
+                && layer->kind != LayerKind::Highlighter;
+        };
+        // An explicit single selection wins; otherwise draw into whatever is on top.
+        auto target = d->selectedIds.size() == 1 ? d->history.layerStore().find(d->selectedIds.front()) : nullptr;
+        if (!target && d->selectedIds.isEmpty()) {
+            const auto &layers = d->history.layerStore().layers();
+            for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
+                if (acceptsContent(*it)) {
+                    target = *it;
+                    break;
+                }
+            }
+        }
         const auto newTool = d->tool->type();
-        const bool targetIsSelfContained = target && targetKind != LayerKind::Blur && targetKind != LayerKind::Pixelate && targetKind != LayerKind::Highlighter;
         const bool toolIsSelfContained =
             newTool != AnnotationTool::BlurTool && newTool != AnnotationTool::PixelateTool && newTool != AnnotationTool::HighlighterTool;
-        if (targetIsSelfContained && toolIsSelfContained) {
+        if (acceptsContent(target) && toolIsSelfContained) {
             d->autoJoinTargetId = target->id;
-        } else {
-            Q_EMIT autoJoinRejected(QStringLiteral("Auto-join requires one self-contained target and drawing tool."));
+        } else if (!toolIsSelfContained && (target || !d->selectedIds.isEmpty())) {
+            Q_EMIT autoJoinRejected(QStringLiteral("Blur, pixelate and highlighter strokes depend on what is underneath, so they cannot be joined."));
+        } else if (target && target->contentLocked) {
+            Q_EMIT autoJoinRejected(QStringLiteral("This layer's content is locked. Unlock it to draw into it."));
+        } else if (d->selectedIds.size() > 1) {
+            Q_EMIT autoJoinRejected(QStringLiteral("Select a single layer to draw into, or deselect to draw into the top layer."));
         }
     }
 
@@ -759,7 +799,6 @@ void AnnotationDocument::beginItem(const QPointF &point)
             d->setRepaintRegion(result.item->renderRect());
         }
     }
-
     using enum AnnotationTool::Tool;
     using enum AnnotationTool::Option;
     HistoryItem temp;
@@ -1120,7 +1159,7 @@ void AnnotationDocument::selectItems(const QRectF &rect)
     const auto &layers = d->history.layerStore().layers();
     for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
         const auto item = d->renderedLayer(*it);
-        if (item && item->visibleTraits() && Traits::interactivePath(item->traits()).intersects(target)) {
+        if (item && item->visibleTraits() && !(*it)->propertyLocked && Traits::interactivePath(item->traits()).intersects(target)) {
             selection.ids.append(item->id);
         }
     }
@@ -1149,10 +1188,13 @@ void AnnotationDocument::deleteSelectedItem()
     const auto &layers = d->history.layerStore().layers();
     for (qsizetype index = layers.size() - 1; index >= 0; --index) {
         const auto &layer = layers[index];
-        if (layer && before.ids.contains(layer->id)) {
+        if (layer && before.ids.contains(layer->id) && !isLayerLocked(layer->id)) {
             d->setRepaintRegion(layer->renderRect());
             transaction.deltas.append(RemoveLayer{*layer, index});
         }
+    }
+    if (transaction.deltas.isEmpty()) {
+        return;
     }
     const auto result = d->history.commit(std::move(transaction));
     if (!result.undoListChanged) {
@@ -1180,7 +1222,8 @@ QList<LayerId> AnnotationDocument::itemsAt(const QRectF &rect) const
     const auto &layers = d->history.layerStore().layers();
     for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
         const auto rendered = d->renderedLayer(*it);
-        if (!rendered || !rendered->visibleTraits()) {
+        if (!rendered || !rendered->visibleTraits() || (*it)->propertyLocked) {
+            // Property-locked layers cannot be moved, so the pointer passes through them.
             continue;
         }
         const auto &interactive = std::get<Traits::Interactive::Opt>(rendered->traits());
@@ -1266,6 +1309,9 @@ QString AnnotationDocument::mergeSelectionError() const
         if (!layer || index < 0 || layer->kind == LayerKind::Blur || layer->kind == LayerKind::Pixelate || layer->kind == LayerKind::Highlighter) {
             return QStringLiteral("Merge requires contiguous layers without backdrop-dependent effects.");
         }
+        if (layer->contentLocked) {
+            return QStringLiteral("Unlock the content of every selected layer before merging.");
+        }
         indices.append(index);
     }
     std::sort(indices.begin(), indices.end());
@@ -1313,9 +1359,12 @@ LayerId AnnotationDocument::mergeSelectedItems()
     d->paintAnnotations(&painter, bounds.toAlignedRect(), lastIndex + 1, firstIndex);
     painter.end();
 
-    auto merged = std::make_shared<HistoryItem>();
-    merged->id = d->history.allocateLayerId();
-    merged->kind = LayerKind::Image;
+    // Merging burns the upper layers into the lowest selected one, so that layer keeps its
+    // identity and its locks instead of being replaced by an anonymous new layer.
+    const auto &layers = d->history.layerStore().layers();
+    auto merged = std::make_shared<HistoryItem>(*layers[firstIndex]);
+    merged->kind = LayerKind::Raster;
+    merged->traits() = {};
     QPainterPath path;
     path.addRect(bounds);
     std::get<Traits::Geometry::Opt>(merged->traits()).emplace(path);
@@ -1329,11 +1378,10 @@ LayerId AnnotationDocument::mergeSelectedItems()
     transaction.item = merged;
     transaction.selectionBefore = d->selectionState();
     transaction.selectionAfter = SelectionState{{merged->id}, merged->id};
-    const auto &layers = d->history.layerStore().layers();
-    for (auto index = lastIndex; index >= firstIndex; --index) {
+    for (auto index = lastIndex; index > firstIndex; --index) {
         transaction.deltas.append(RemoveLayer{*layers[index], index});
     }
-    transaction.deltas.append(InsertLayer{*merged, firstIndex});
+    transaction.deltas.append(UpdateLayer{*layers[firstIndex], *merged, firstIndex});
     const auto result = d->history.commit(std::move(transaction));
     if (!result.undoListChanged) {
         return {};
@@ -1426,7 +1474,7 @@ bool AnnotationDocument::commitSelectionTransform()
     for (const auto id : d->selectedIds) {
         const auto before = d->history.layerStore().find(id);
         const auto after = d->groupTempItems.value(id);
-        if (before && after && before->traits() != after->traits()) {
+        if (before && after && !before->propertyLocked && before->traits() != after->traits()) {
             transaction.deltas.append(UpdateLayer{*before, *after});
         }
     }
@@ -1471,6 +1519,71 @@ void AnnotationDocument::sendToBack(LayerId id)
 bool AnnotationDocument::moveLayer(LayerId id, qsizetype destinationIndex)
 {
     return d->reorderLayer(id, destinationIndex);
+}
+
+bool AnnotationDocument::isLayerLocked(LayerId id) const
+{
+    const auto layer = d->history.layerStore().find(id);
+    if (!layer) {
+        return false;
+    }
+    // The bottom layer is what everything else sits on, so it is always protected.
+    return layer->layerLocked || d->history.layerStore().indexOf(id) == 0;
+}
+
+bool AnnotationDocument::isContentLocked(LayerId id) const
+{
+    const auto layer = d->history.layerStore().find(id);
+    return layer && layer->contentLocked;
+}
+
+bool AnnotationDocument::isPropertyLocked(LayerId id) const
+{
+    const auto layer = d->history.layerStore().find(id);
+    return layer && layer->propertyLocked;
+}
+
+void AnnotationDocument::setLayerLocked(LayerId id, bool locked)
+{
+    const auto layer = d->history.layerStore().find(id);
+    if (!layer || layer->layerLocked == locked) {
+        return;
+    }
+    if (!locked && d->history.layerStore().indexOf(id) == 0) {
+        // Unlocking the bottom layer only becomes possible once something else is below it.
+        return;
+    }
+    layer->layerLocked = locked;
+    Q_EMIT layerLocksChanged();
+}
+
+void AnnotationDocument::setContentLocked(LayerId id, bool locked)
+{
+    const auto layer = d->history.layerStore().find(id);
+    if (!layer || layer->contentLocked == locked) {
+        return;
+    }
+    layer->contentLocked = locked;
+    Q_EMIT layerLocksChanged();
+}
+
+void AnnotationDocument::setPropertyLocked(LayerId id, bool locked)
+{
+    const auto layer = d->history.layerStore().find(id);
+    if (!layer || layer->propertyLocked == locked) {
+        return;
+    }
+    layer->propertyLocked = locked;
+    if (locked && d->selectedIds.contains(id)) {
+        // A layer whose properties are frozen should not stay in a transform selection.
+        auto selection = d->selectionState();
+        selection.ids.removeOne(id);
+        if (selection.primary == id) {
+            selection.primary = selection.ids.isEmpty() ? 0 : selection.ids.constLast();
+        }
+        d->setSelection(selection);
+    }
+    Q_EMIT layerLocksChanged();
 }
 
 LayerId AnnotationDocument::createRasterLayer()
@@ -1745,7 +1858,8 @@ bool SelectedItemWrapper::hasSelection() const
 
 bool SelectedItemWrapper::isImage() const
 {
-    return d->document->d->tempItem && d->document->d->tempItem->kind == LayerKind::Image;
+    // Both imported images and burned-in raster layers are pixel content.
+    return d->document->d->tempItem && std::get<Traits::Image::Opt>(d->document->d->tempItem->traits()).has_value();
 }
 
 AnnotationTool::Options SelectedItemWrapper::options() const

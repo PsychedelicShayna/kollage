@@ -154,11 +154,10 @@ public:
     /// Image device pixel ratio
     qreal imageDpr() const;
 
-    QImage baseImage() const;
-    // Get the base image section for the current canvas rect.
-    QImage canvasBaseImage() const;
-    /// Set the base image. Based on the base image, also set image size, image device pixel ratio
-    // and canvas rect. Cannot be undone.
+    // The canvas area filled with the canvas background colour, without any layers.
+    QImage canvasBackgroundImage() const;
+    /// Replace the document contents with the given image: the canvas is resized to fit it and
+    /// the image becomes the only layer. Cannot be undone.
     void setBaseImage(const QImage &image);
     void setCanvasBackground(const QColor &background);
 
@@ -285,6 +284,12 @@ public:
     Q_INVOKABLE bool moveLayer(LayerId id, qsizetype destinationIndex);
     Q_INVOKABLE LayerId createRasterLayer();
 
+    Q_INVOKABLE bool isLayerLocked(LayerId id) const;
+    Q_INVOKABLE bool isContentLocked(LayerId id) const;
+    Q_INVOKABLE bool isPropertyLocked(LayerId id) const;
+    Q_INVOKABLE void setLayerLocked(LayerId id, bool locked);
+    Q_INVOKABLE void setContentLocked(LayerId id, bool locked);
+    Q_INVOKABLE void setPropertyLocked(LayerId id, bool locked);
 Q_SIGNALS:
     void selectedItemWrapperChanged();
     void selectionChanged();
@@ -292,6 +297,9 @@ Q_SIGNALS:
     void autoJoinEnabledChanged();
     void autoJoinRejected(const QString &message);
     void undoStackDepthChanged();
+    void layerLocksChanged();
+    void layersAboutToReset();
+    void layersReset();
     void redoStackDepthChanged();
     void canvasRectChanged();
     void imageSizeChanged();

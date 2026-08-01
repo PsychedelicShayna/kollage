@@ -40,6 +40,12 @@ struct KOLLAGE_EXPORT LayerRecord {
 
     LayerId id = 0;
     LayerKind kind = LayerKind::Rectangle;
+    // Layer lock: the layer cannot be deleted. The bottom layer is always locked.
+    bool layerLocked = false;
+    // Content lock: nothing can be burned into this layer.
+    bool contentLocked = false;
+    // Property lock: the layer's properties, including its position, cannot be changed.
+    bool propertyLocked = false;
     Traits::OptTuple m_traits;
 
     bool operator==(const LayerRecord &other) const = default;
@@ -83,6 +89,9 @@ public:
         ZIndexRole,
         SelectedRole,
         PrimaryRole,
+        LayerLockedRole,
+        ContentLockedRole,
+        PropertyLockedRole,
     };
     Q_ENUM(Role)
 

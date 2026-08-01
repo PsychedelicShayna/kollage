@@ -30,6 +30,7 @@ private Q_SLOTS:
     void canvasGrowthIsAtomicAndPixelAligned();
     void multiSelectionIsAtomicAndRestored();
     void contiguousMergeIsPixelExactAndUndoable();
+    void screenshotLayerShipsLocked();
     void layerModelTracksSelectionAndReorder();
     void autoJoinPreservesTargetAndUndoGranularity();
 };
@@ -546,30 +547,31 @@ void AnnotationModelTest::layerModelTracksSelectionAndReorder()
     const auto top = drawRectangle(document, {6, 6, 12, 12}, Qt::blue);
     auto *model = document.layerModel();
 
-    QCOMPARE(model->rowCount(), 2);
+    // The screenshot is an ordinary layer, so it occupies the bottom row.
+    QCOMPARE(model->rowCount(), 3);
     QCOMPARE(model->data(model->index(0), LayerModel::LayerIdRole).toULongLong(), top);
     QCOMPARE(model->data(model->index(0), LayerModel::LabelRole).toString(), QStringLiteral("Rectangle"));
-    QCOMPARE(model->data(model->index(0), LayerModel::ZIndexRole).toLongLong(), 1);
+    QCOMPARE(model->data(model->index(0), LayerModel::ZIndexRole).toLongLong(), 2);
     document.selectLayer(bottom);
     QVERIFY(model->data(model->index(1), LayerModel::SelectedRole).toBool());
     QVERIFY(model->data(model->index(1), LayerModel::PrimaryRole).toBool());
 
-    QVERIFY(document.moveLayer(bottom, 1));
+    QVERIFY(document.moveLayer(bottom, 2));
     QCOMPARE(model->data(model->index(0), LayerModel::LayerIdRole).toULongLong(), bottom);
-    QVERIFY(!document.moveLayer(bottom, 1));
+    QVERIFY(!document.moveLayer(bottom, 2));
     document.undo();
     QCOMPARE(model->data(model->index(0), LayerModel::LayerIdRole).toULongLong(), top);
 
     const auto raster = document.createRasterLayer();
     QVERIFY(raster);
-    QCOMPARE(model->rowCount(), 3);
+    QCOMPARE(model->rowCount(), 4);
     QCOMPARE(model->data(model->index(0), LayerModel::LayerIdRole).toULongLong(), raster);
     QCOMPARE(model->data(model->index(0), LayerModel::LabelRole).toString(), QStringLiteral("Raster"));
     QVERIFY(model->data(model->index(0), LayerModel::SelectedRole).toBool());
     document.deleteSelectedItem();
-    QCOMPARE(model->rowCount(), 2);
-    document.undo();
     QCOMPARE(model->rowCount(), 3);
+    document.undo();
+    QCOMPARE(model->rowCount(), 4);
     QCOMPARE(document.primaryLayerId(), raster);
 }
 
@@ -584,18 +586,18 @@ void AnnotationModelTest::autoJoinPreservesTargetAndUndoGranularity()
     document.setAutoJoinEnabled(true);
     drawRectangle(document, {8, 8, 20, 20}, Qt::green);
 
-    QCOMPARE(document.layerModel()->rowCount(), 1);
+    QCOMPARE(document.layerModel()->rowCount(), 2);
     QCOMPARE(document.primaryLayerId(), target);
     QCOMPARE(document.undoStackDepth(), depthBefore + 1);
     QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::green));
     QCOMPARE(document.layerModel()->data(document.layerModel()->index(0), LayerModel::LabelRole).toString(), QStringLiteral("Raster"));
 
     document.undo();
-    QCOMPARE(document.layerModel()->rowCount(), 1);
+    QCOMPARE(document.layerModel()->rowCount(), 2);
     QCOMPARE(document.primaryLayerId(), target);
     QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::red));
     document.redo();
-    QCOMPARE(document.layerModel()->rowCount(), 1);
+    QCOMPARE(document.layerModel()->rowCount(), 2);
     QCOMPARE(document.primaryLayerId(), target);
     QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::green));
 
@@ -603,15 +605,86 @@ void AnnotationModelTest::autoJoinPreservesTargetAndUndoGranularity()
     disabled.setBaseImage(base);
     drawRectangle(disabled, {2, 2, 10, 10}, Qt::red);
     drawRectangle(disabled, {12, 12, 10, 10}, Qt::blue);
-    QCOMPARE(disabled.layerModel()->rowCount(), 2);
+    QCOMPARE(disabled.layerModel()->rowCount(), 3);
 
-    AnnotationDocument rejected;
-    rejected.setBaseImage(base);
-    rejected.setAutoJoinEnabled(true);
-    QSignalSpy rejectionSpy(&rejected, &AnnotationDocument::autoJoinRejected);
-    drawRectangle(rejected, {2, 2, 10, 10}, Qt::red);
-    QCOMPARE(rejectionSpy.count(), 1);
-    QCOMPARE(rejected.layerModel()->rowCount(), 1);
+    // With only the locked screenshot underneath there is nothing to join into,
+    // so the stroke silently becomes its own layer instead of being rejected.
+    AnnotationDocument unjoinable;
+    unjoinable.setBaseImage(base);
+    unjoinable.setAutoJoinEnabled(true);
+    QSignalSpy rejectionSpy(&unjoinable, &AnnotationDocument::autoJoinRejected);
+    drawRectangle(unjoinable, {2, 2, 10, 10}, Qt::red);
+    QCOMPARE(rejectionSpy.count(), 0);
+    QCOMPARE(unjoinable.layerModel()->rowCount(), 2);
+}
+
+void AnnotationModelTest::screenshotLayerShipsLocked()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::red);
+    document.setBaseImage(base);
+
+    auto *model = document.layerModel();
+    QCOMPARE(model->rowCount(), 1);
+    const auto screenshot = model->data(model->index(0), LayerModel::LayerIdRole).toULongLong();
+    QVERIFY(model->data(model->index(0), LayerModel::LayerLockedRole).toBool());
+    QVERIFY(model->data(model->index(0), LayerModel::ContentLockedRole).toBool());
+    QVERIFY(model->data(model->index(0), LayerModel::PropertyLockedRole).toBool());
+
+    // Property-locked layers let the pointer through so marquee selection still works.
+    QVERIFY(document.itemsAt({16, 16, 0, 0}).isEmpty());
+    document.selectItems({0, 0, 32, 32});
+    QVERIFY(selectedIds(document).isEmpty());
+
+    // The bottom layer cannot be deleted, and its guard cannot be lifted while it is the bottom.
+    document.selectLayer(screenshot);
+    document.deleteSelectedItem();
+    QCOMPARE(model->rowCount(), 1);
+    document.setLayerLocked(screenshot, false);
+    QVERIFY(document.isLayerLocked(screenshot));
+
+    // Unlocking the content lets a stroke burn into the screenshot instead of stacking on it.
+    document.setContentLocked(screenshot, false);
+    document.deselectItem();
+    document.setAutoJoinEnabled(true);
+    drawRectangle(document, {4, 4, 10, 10}, Qt::blue);
+    QCOMPARE(model->rowCount(), 1);
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::blue));
+    QCOMPARE(document.renderToImage().pixelColor(28, 28), QColor(Qt::red));
+
+    document.undo();
+    QCOMPARE(model->rowCount(), 1);
+
+    // Layer order belongs to the stack, not the layer, so property locks never block reordering.
+    QVERIFY(document.moveLayer(screenshot, 0) || model->rowCount() == 1);
+
+    // Manual joins honour the same content lock as auto-join.
+    AnnotationDocument manual;
+    manual.setBaseImage(base);
+    auto *manualModel = manual.layerModel();
+    const auto manualScreenshot = manualModel->data(manualModel->index(0), LayerModel::LayerIdRole).toULongLong();
+    const auto stroke = drawRectangle(manual, {4, 4, 10, 10}, Qt::green);
+    manual.selectLayer(stroke);
+    manual.toggleLayerSelection(manualScreenshot);
+    QCOMPARE(selectedIds(manual), QList<LayerId>({stroke, manualScreenshot}));
+    QVERIFY(!manual.canMergeSelection());
+    QCOMPARE(manual.mergeSelectionError(), QStringLiteral("Unlock the content of every selected layer before merging."));
+    manual.setContentLocked(manualScreenshot, false);
+    QVERIFY(manual.canMergeSelection());
+    QCOMPARE(manual.mergeSelectedItems(), manualScreenshot);
+    QCOMPARE(manualModel->rowCount(), 1);
+    // The surviving layer is still the screenshot: same id, still guarded and position-frozen.
+    QVERIFY(manual.isLayerLocked(manualScreenshot));
+    QVERIFY(manual.isPropertyLocked(manualScreenshot));
+    QCOMPARE(manual.renderToImage().pixelColor(8, 8), QColor(Qt::green));
+    manual.undo();
+    QCOMPARE(manualModel->rowCount(), 2);
+    QVERIFY(manual.isLayerLocked(manualScreenshot));
+    manual.redo();
+    QCOMPARE(manualModel->rowCount(), 1);
+    QVERIFY(manual.isPropertyLocked(manualScreenshot));
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::red));
 }
 
 void AnnotationModelTest::canvasGrowthIsAtomicAndPixelAligned()

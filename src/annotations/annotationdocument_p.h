@@ -61,10 +61,8 @@ public:
     QMatrix4x4 renderTransform;
     // transform for processing annotation input
     QMatrix4x4 inputTransform;
-    // The base screenshot image
-    QImage baseImage;
-    // A cache for a cropped or transformed version of the base image.
-    QImage baseImageCache;
+    // A canvas-sized image filled with the canvas background colour.
+    QImage backgroundImage;
     // An image containing just the annotations.
     // It is separate so that we don't need to keep repainting the image underneath.
     QImage annotationsImage;
@@ -83,6 +81,7 @@ public:
     QHash<LayerId, HistoryItem::shared_ptr> groupTempItems;
     bool autoJoinEnabled = false;
     LayerId autoJoinTargetId = 0;
+    void insertBaseLayer(const QImage &image, const QRectF &rect);
     History history;
 
     AnnotationDocumentPrivate(AnnotationDocument *q)
