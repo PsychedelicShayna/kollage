@@ -173,11 +173,9 @@ CanvasState AnnotationDocumentPrivate::canvasState() const
 
 std::optional<CanvasState> AnnotationDocumentPrivate::grownCanvasForItem(const HistoryItem &item) const
 {
-    if (item.kind != LayerKind::Image) {
-        return std::nullopt;
-    }
+    // Pushing anything past an edge grows the canvas, the way ksnip does it.
     const auto &geometry = std::get<Traits::Geometry::Opt>(item.traits());
-    if (!geometry) {
+    if (!geometry || !Traits::canBeVisible(item.traits())) {
         return std::nullopt;
     }
     const auto grownRect = snapOutward(canvasRect.united(geometry->path.boundingRect()), imageDpr);
@@ -256,6 +254,11 @@ void AnnotationDocument::setBaseImage(const QImage &image)
     }
 }
 
+QColor AnnotationDocument::canvasBackground() const
+{
+    return d->canvasBackground;
+}
+
 void AnnotationDocument::setCanvasBackground(const QColor &background)
 {
     if (!background.isValid() || d->canvasBackground == background) {
@@ -264,6 +267,7 @@ void AnnotationDocument::setCanvasBackground(const QColor &background)
     d->canvasBackground = background;
     d->history.setCanvasState(d->canvasState());
     d->setCanvas(d->canvasRect, d->imageDpr);
+    Q_EMIT canvasBackgroundChanged();
 }
 
 void AnnotationDocument::setBaseImage(const QString &path)
@@ -1471,12 +1475,19 @@ bool AnnotationDocument::commitSelectionTransform()
     transaction.selectionBefore = selection;
     transaction.selectionAfter = selection;
     transaction.item = d->groupTempItems.value(selection.primary);
+    QRectF grownRect = d->canvasRect;
     for (const auto id : d->selectedIds) {
         const auto before = d->history.layerStore().find(id);
         const auto after = d->groupTempItems.value(id);
         if (before && after && !before->propertyLocked && before->traits() != after->traits()) {
             transaction.deltas.append(UpdateLayer{*before, *after});
+            grownRect = grownRect.united(Traits::geometryPath(after->traits()).boundingRect());
         }
+    }
+    const CanvasState grownCanvas{snapOutward(grownRect, d->imageDpr), d->canvasBackground, d->imageDpr};
+    const bool growsCanvas = grownCanvas.rect != d->canvasRect && d->canAllocateCanvas(grownCanvas);
+    if (growsCanvas) {
+        transaction.deltas.append(ResizeCanvas{d->canvasState(), grownCanvas});
     }
     const auto result = d->history.commit(std::move(transaction));
     if (!result.undoListChanged) {
@@ -1487,6 +1498,9 @@ bool AnnotationDocument::commitSelectionTransform()
     Q_EMIT undoStackDepthChanged();
     if (result.redoListChanged) {
         Q_EMIT redoStackDepthChanged();
+    }
+    if (growsCanvas) {
+        d->setCanvas(grownCanvas.rect, grownCanvas.dpr);
     }
     if (wasModified != d->history.isModified()) {
         Q_EMIT modifiedChanged();

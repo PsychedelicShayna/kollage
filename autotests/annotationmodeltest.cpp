@@ -31,6 +31,7 @@ private Q_SLOTS:
     void multiSelectionIsAtomicAndRestored();
     void contiguousMergeIsPixelExactAndUndoable();
     void screenshotLayerShipsLocked();
+    void pushingLayersGrowsCanvas();
     void layerModelTracksSelectionAndReorder();
     void autoJoinPreservesTargetAndUndoGranularity();
 };
@@ -685,6 +686,33 @@ void AnnotationModelTest::screenshotLayerShipsLocked()
     QCOMPARE(manualModel->rowCount(), 1);
     QVERIFY(manual.isPropertyLocked(manualScreenshot));
     QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::red));
+}
+
+void AnnotationModelTest::pushingLayersGrowsCanvas()
+{
+    AnnotationDocument document;
+    QImage base(40, 40, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+    document.setBaseImage(base);
+    const auto left = drawRectangle(document, {2, 2, 10, 10}, Qt::red);
+    const auto right = drawRectangle(document, {20, 2, 10, 10}, Qt::blue);
+    const auto canvasBefore = document.canvasRect();
+    const auto depthBefore = document.undoStackDepth();
+
+    document.selectLayer(left);
+    document.toggleLayerSelection(right);
+    QMatrix4x4 translation;
+    translation.translate(25, 0);
+    document.applySelectionTransform(translation);
+    QVERIFY(document.commitSelectionTransform());
+
+    // Pushing past the edge widens the canvas in the same undo step.
+    QVERIFY(document.canvasRect().right() > canvasBefore.right());
+    QCOMPARE(document.undoStackDepth(), depthBefore + 1);
+
+    document.undo();
+    QCOMPARE(document.canvasRect(), canvasBefore);
+    QCOMPARE(document.undoStackDepth(), depthBefore);
 }
 
 void AnnotationModelTest::canvasGrowthIsAtomicAndPixelAligned()

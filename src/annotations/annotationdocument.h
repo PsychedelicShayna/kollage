@@ -74,6 +74,11 @@ class KOLLAGE_EXPORT AnnotationDocument : public QObject
      */
     Q_PROPERTY(QRectF canvasRect READ canvasRect NOTIFY canvasRectChanged)
     /*!
+     * \qmlproperty color AnnotationDocument::canvasBackground
+     * The colour painted behind every layer.
+     */
+    Q_PROPERTY(QColor canvasBackground READ canvasBackground WRITE setCanvasBackground NOTIFY canvasBackgroundChanged)
+    /*!
      * \qmlproperty size AnnotationDocument::imageSize
      */
     Q_PROPERTY(QSizeF imageSize READ imageSize NOTIFY imageSizeChanged)
@@ -159,6 +164,7 @@ public:
     /// Replace the document contents with the given image: the canvas is resized to fit it and
     /// the image becomes the only layer. Cannot be undone.
     void setBaseImage(const QImage &image);
+    QColor canvasBackground() const;
     void setCanvasBackground(const QColor &background);
 
     /*!
@@ -298,6 +304,7 @@ Q_SIGNALS:
     void autoJoinRejected(const QString &message);
     void undoStackDepthChanged();
     void layerLocksChanged();
+    void canvasBackgroundChanged();
     void layersAboutToReset();
     void layersReset();
     void redoStackDepthChanged();
