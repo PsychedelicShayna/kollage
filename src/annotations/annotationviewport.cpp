@@ -148,8 +148,13 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
     d->repaintBaseImage = true;
     d->repaintAnnotations = true;
     ++d->contentGeneration;
+    // Deriving the tone samples the canvas, so it runs once per base image, never per repaint,
+    // and never at all in the capture overlay where the canvas covers the whole viewport.
     auto updateVoidTone = [this] {
-        const auto tone = deriveVoidTone(d->document ? d->document->renderToImage() : QImage{});
+        if (!d->document || d->document->canvasRect().isEmpty()) {
+            return;
+        }
+        const auto tone = deriveVoidTone(d->document->canvasBaseSample());
         if (tone != d->voidTone) {
             d->voidTone = tone;
             Q_EMIT voidToneChanged();
@@ -160,12 +165,12 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
         using RepaintType = AnnotationDocument::RepaintType;
         if (types.testFlag(RepaintType::BaseImage)) {
             d->repaintBaseImage = true;
+            updateVoidTone();
         }
         if (types.testFlag(RepaintType::Annotations)) {
             d->repaintAnnotations = true;
             ++d->contentGeneration;
         }
-        updateVoidTone();
         update();
     };
     connect(doc, &AnnotationDocument::repaintNeeded, this, repaint);

@@ -28,6 +28,7 @@ private Q_SLOTS:
     void altWheelCyclesOverlapStacks();
     void voidToneUsesCanvasBorder();
     void imageLayersRenderAndTransform();
+    void embeddedImageIsAtomicAndHonoursContentLock();
     void canvasGrowthIsAtomicAndPixelAligned();
     void multiSelectionIsAtomicAndRestored();
     void contiguousMergeIsPixelExactAndUndoable();
@@ -404,6 +405,41 @@ void AnnotationModelTest::imageLayersRenderAndTransform()
     QCOMPARE(document.renderToImage().pixelColor(5, 5), QColor(Qt::red));
     document.redo();
     QCOMPARE(document.renderToImage().pixelColor(13, 9), QColor(Qt::red));
+}
+
+void AnnotationModelTest::embeddedImageIsAtomicAndHonoursContentLock()
+{
+    AnnotationDocument document;
+    QImage base(24, 24, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto target = drawRectangle(document, {2, 2, 16, 16}, Qt::red);
+    const auto layerCount = document.layerModel()->rowCount();
+    const auto undoDepth = document.undoStackDepth();
+
+    QImage embedded(4, 4, QImage::Format_ARGB32_Premultiplied);
+    embedded.fill(Qt::blue);
+    QCOMPARE(document.embedImage(embedded, {6, 6, 4, 4}), target);
+    QCOMPARE(document.layerModel()->rowCount(), layerCount);
+    QCOMPARE(document.undoStackDepth(), undoDepth + 1);
+    QCOMPARE(document.renderToImage().pixelColor(7, 7), QColor(Qt::blue));
+
+    document.undo();
+    QCOMPARE(document.layerModel()->rowCount(), layerCount);
+    QCOMPARE(document.renderToImage().pixelColor(7, 7), QColor(Qt::red));
+
+    document.redo();
+    QCOMPARE(document.layerModel()->rowCount(), layerCount);
+    QCOMPARE(document.renderToImage().pixelColor(7, 7), QColor(Qt::blue));
+
+    document.setContentLocked(target, true);
+    QSignalSpy rejectionSpy(&document, &AnnotationDocument::autoJoinRejected);
+    const auto lockedDepth = document.undoStackDepth();
+    QCOMPARE(document.embedImage(embedded, {10, 10, 4, 4}), LayerId{});
+    QCOMPARE(rejectionSpy.count(), 1);
+    QVERIFY(rejectionSpy.at(0).at(0).toString().contains(QStringLiteral("locked")));
+    QCOMPARE(document.layerModel()->rowCount(), layerCount);
+    QCOMPARE(document.undoStackDepth(), lockedDepth);
 }
 
 static QList<LayerId> selectedIds(const AnnotationDocument &document)

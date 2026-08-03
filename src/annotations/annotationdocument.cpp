@@ -226,6 +226,17 @@ QImage AnnotationDocument::canvasBackgroundImage() const
     return d->backgroundImage;
 }
 
+QImage AnnotationDocument::canvasBaseSample() const
+{
+    const auto &layers = d->history.layerStore().layers();
+    if (!layers.isEmpty() && layers.constFirst()) {
+        if (const auto &image = std::get<Traits::Image::Opt>(layers.constFirst()->traits())) {
+            return image->pixels;
+        }
+    }
+    return d->backgroundImage;
+}
+
 void AnnotationDocument::setBaseImage(const QImage &image)
 {
     // The base image is an ordinary layer sitting on the canvas, so replacing it
@@ -586,6 +597,109 @@ LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targe
     d->setSelection({{item->id}, item->id});
     d->tool->setType(AnnotationTool::SelectTool);
     return item->id;
+}
+
+LayerId AnnotationDocument::embedImage(const QImage &image, const QRectF &targetRect)
+{
+    if (image.isNull() || targetRect.isEmpty()) {
+        return {};
+    }
+
+    commitSelectionTransform();
+    d->selectedItemWrapper->commitChanges();
+
+    HistoryItem::shared_ptr target;
+    if (d->selectedIds.size() == 1) {
+        target = d->history.layerStore().find(d->selectedIds.front());
+        if (target && target->contentLocked) {
+            Q_EMIT autoJoinRejected(QStringLiteral("This layer's content is locked. Unlock it to embed into it."));
+            return {};
+        }
+    } else if (d->selectedIds.isEmpty()) {
+        const auto &layers = d->history.layerStore().layers();
+        for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
+            if (*it && !(*it)->contentLocked && (*it)->kind != LayerKind::Blur && (*it)->kind != LayerKind::Pixelate && (*it)->kind != LayerKind::Highlighter) {
+                target = *it;
+                break;
+            }
+        }
+    } else {
+        Q_EMIT autoJoinRejected(QStringLiteral("Select a single layer to embed into, or deselect to embed into the top layer."));
+        return {};
+    }
+
+    if (!target || target->kind == LayerKind::Blur || target->kind == LayerKind::Pixelate || target->kind == LayerKind::Highlighter) {
+        Q_EMIT autoJoinRejected(QStringLiteral("There is no unlocked layer that accepts embedded content."));
+        return {};
+    }
+
+    auto embedded = std::make_shared<HistoryItem>();
+    embedded->id = d->history.allocateLayerId();
+    embedded->kind = LayerKind::Image;
+    QPainterPath embeddedPath;
+    embeddedPath.addRect(targetRect);
+    std::get<Traits::Geometry::Opt>(embedded->traits()).emplace(embeddedPath);
+    std::get<Traits::Interactive::Opt>(embedded->traits()).emplace();
+    std::get<Traits::Visual::Opt>(embedded->traits()).emplace();
+    std::get<Traits::Image::Opt>(embedded->traits()).emplace(image);
+    Traits::initOptTuple(embedded->traits());
+
+    const auto targetIndex = d->history.layerStore().indexOf(target->id);
+    if (targetIndex < 0 || !d->history.layerStore().insert(targetIndex + 1, embedded)) {
+        return {};
+    }
+
+    QRectF bounds = targetRect;
+    if (Traits::canBeVisible(target->traits())) {
+        bounds = bounds.united(target->renderRect());
+    }
+    bounds = snapOutward(bounds, d->imageDpr);
+    const QSize pixelSize(qRound(bounds.width() * d->imageDpr), qRound(bounds.height() * d->imageDpr));
+    auto pixels = defaultImage(pixelSize, d->imageDpr);
+    if (pixels.isNull()) {
+        d->history.layerStore().remove(embedded->id);
+        return {};
+    }
+
+    QPainter painter(&pixels);
+    painter.translate(-bounds.topLeft());
+    d->paintAnnotations(&painter, bounds.toAlignedRect(), targetIndex + 2, targetIndex);
+    painter.end();
+
+    HistoryItem joined = *target;
+    joined.kind = LayerKind::Raster;
+    joined.traits() = {};
+    QPainterPath joinedPath;
+    joinedPath.addRect(bounds);
+    std::get<Traits::Geometry::Opt>(joined.traits()).emplace(joinedPath);
+    std::get<Traits::Interactive::Opt>(joined.traits()).emplace();
+    std::get<Traits::Visual::Opt>(joined.traits()).emplace();
+    std::get<Traits::Image::Opt>(joined.traits()).emplace(pixels);
+    Traits::initOptTuple(joined.traits());
+
+    const bool wasModified = d->history.isModified();
+    HistoryTransaction transaction;
+    transaction.item = std::make_shared<HistoryItem>(joined);
+    transaction.selectionBefore = d->selectionState();
+    transaction.selectionAfter = SelectionState{{target->id}, target->id};
+    transaction.deltas.append(AutoJoinLayer{*target, joined, embedded->id});
+    const auto result = d->history.commit(std::move(transaction));
+    if (!result.undoListChanged) {
+        d->history.layerStore().remove(embedded->id);
+        return {};
+    }
+
+    d->setRepaintRegion(bounds.united(target->renderRect()));
+    d->restoreHistorySelection();
+    d->tool->setType(AnnotationTool::SelectTool);
+    Q_EMIT undoStackDepthChanged();
+    if (result.redoListChanged) {
+        Q_EMIT redoStackDepthChanged();
+    }
+    if (wasModified != d->history.isModified()) {
+        Q_EMIT modifiedChanged();
+    }
+    return target->id;
 }
 
 QImage AnnotationDocumentPrivate::rangeImage(qsizetype endLayer) const

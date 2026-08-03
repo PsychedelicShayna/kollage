@@ -156,6 +156,9 @@ public:
     /// Image size in raw pixels
     QSizeF imageSize() const;
 
+    // A cheap stand-in for the canvas contents: the bottom layer's pixels, or the background.
+    // Callers only sample its border, so this deliberately avoids compositing the document.
+    QImage canvasBaseSample() const;
     /// Image device pixel ratio
     qreal imageDpr() const;
 
@@ -232,6 +235,7 @@ public:
     Q_INVOKABLE bool saveImage(const QString &path) const;
 
     LayerId insertImage(const QImage &image, const QRectF &targetRect);
+    Q_INVOKABLE LayerId embedImage(const QImage &image, const QRectF &targetRect);
 
     // True when there is an item at the end of the undo stack and it is invalid.
     bool isCurrentItemValid() const;
