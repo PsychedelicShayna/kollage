@@ -155,6 +155,8 @@ AnimatedLoader {
             if (wasEmpty) {
                 root.document.selectedItem.commitChanges()
             } else {
+                commitChangesTimer.scheduledDocument = root.document
+                commitChangesTimer.scheduledSelectedItemWrapper = root.document.selectedItem
                 commitChangesTimer.restart()
             }
         }
@@ -168,14 +170,40 @@ AnimatedLoader {
 
         Timer {
             id: commitChangesTimer
+            property var scheduledDocument
+            property var scheduledSelectedItemWrapper
             interval: 250
-            onTriggered: root.document.selectedItem.commitChanges()
+            onTriggered: {
+                if (root.document === scheduledDocument
+                        && root.document.selectedItem === scheduledSelectedItemWrapper) {
+                    root.document.selectedItem.commitChanges()
+                }
+                scheduledDocument = null
+                scheduledSelectedItemWrapper = null
+            }
         }
 
         Connections {
             target: root.document
             function onSelectedItemWrapperChanged(): void {
                 commitChangesTimer.stop()
+                commitChangesTimer.scheduledDocument = null
+                commitChangesTimer.scheduledSelectedItemWrapper = null
+            }
+        }
+
+        Connections {
+            target: root
+            function onDocumentChanged(): void {
+                if (commitChangesTimer.running
+                        && commitChangesTimer.scheduledDocument
+                        && commitChangesTimer.scheduledSelectedItemWrapper) {
+                    commitChangesTimer.scheduledSelectedItemWrapper.commitChanges()
+                }
+                commitChangesTimer.stop()
+                commitChangesTimer.scheduledDocument = null
+                commitChangesTimer.scheduledSelectedItemWrapper = null
+                textField.select(0, 0)
             }
         }
 
