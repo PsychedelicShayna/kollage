@@ -7,6 +7,8 @@
 
 #include "annotationdocument.h"
 #include "kollage_export.h"
+#include <QColor>
+#include <QImage>
 #include <QMatrix4x4>
 #include <QPainterPath>
 #include <QQuickItem>
@@ -64,6 +66,7 @@ class KOLLAGE_EXPORT AnnotationViewport : public QQuickItem
     Q_PROPERTY(int overlapCycleTotal READ overlapCycleTotal NOTIFY overlapCycleFeedbackChanged)
     Q_PROPERTY(QRectF rubberBand READ rubberBand NOTIFY rubberBandChanged)
     Q_PROPERTY(bool rubberBandActive READ rubberBandActive NOTIFY rubberBandChanged)
+    Q_PROPERTY(QColor voidTone READ voidTone NOTIFY voidToneChanged)
 
 public:
     explicit AnnotationViewport(QQuickItem *parent = nullptr);
@@ -92,6 +95,8 @@ public:
     int overlapCycleTotal() const;
     QRectF rubberBand() const;
     bool rubberBandActive() const;
+    QColor voidTone() const;
+    static QColor deriveVoidTone(const QImage &image);
 
 Q_SIGNALS:
     void viewportRectChanged();
@@ -104,6 +109,7 @@ Q_SIGNALS:
     void hoveredMousePathChanged();
     void overlapCycleFeedbackChanged();
     void rubberBandChanged();
+    void voidToneChanged();
 
 protected:
     void hoverEnterEvent(QHoverEvent *event) override;

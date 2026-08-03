@@ -30,8 +30,7 @@ public:
     bool isHovered = false;
     bool isPressed = false;
     bool allowDraggingSelection = false;
-    bool middleSelecting = false;
-    bool ignoreLeftReleaseAfterMiddleInterrupt = false;
+    bool transientSelecting = false;
     bool acceptKeyReleaseEvents = false;
     QPainterPath hoveredMousePath;
     bool repaintBaseImage = true;
@@ -45,6 +44,7 @@ public:
     quint64 overlapCycleGeneration = 0;
     QRectF rubberBand;
     bool rubberBandActive = false;
+    QColor voidTone = Qt::darkGray;
 
     AnnotationViewportPrivate(AnnotationViewport *q)
         : q(q)
@@ -102,7 +102,7 @@ AnnotationViewport::AnnotationViewport(QQuickItem *parent)
     s_viewportInstances.append(this);
     setFlags({ItemIsFocusScope, ItemHasContents, ItemIsViewport, ItemObservesViewport});
     setAcceptHoverEvents(true);
-    setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
 }
 
 AnnotationViewport::~AnnotationViewport() noexcept
@@ -148,7 +148,15 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
     d->repaintBaseImage = true;
     d->repaintAnnotations = true;
     ++d->contentGeneration;
-    auto repaint = [this](AnnotationDocument::RepaintTypes types) {
+    auto updateVoidTone = [this] {
+        const auto tone = deriveVoidTone(d->document ? d->document->renderToImage() : QImage{});
+        if (tone != d->voidTone) {
+            d->voidTone = tone;
+            Q_EMIT voidToneChanged();
+        }
+    };
+    updateVoidTone();
+    auto repaint = [this, updateVoidTone](AnnotationDocument::RepaintTypes types) {
         using RepaintType = AnnotationDocument::RepaintType;
         if (types.testFlag(RepaintType::BaseImage)) {
             d->repaintBaseImage = true;
@@ -157,6 +165,7 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
             d->repaintAnnotations = true;
             ++d->contentGeneration;
         }
+        updateVoidTone();
         update();
     };
     connect(doc, &AnnotationDocument::repaintNeeded, this, repaint);
@@ -377,17 +386,21 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
     d->lastDocumentPressPos = transform.map(pressPos);
     d->lastDocumentMovePos = d->lastDocumentPressPos;
 
-    const bool middlePress = event->button() == Qt::MiddleButton;
+    const bool transientPress = event->button() == Qt::RightButton && event->modifiers().testFlag(Qt::ShiftModifier);
+    if (event->button() == Qt::RightButton && !transientPress) {
+        QQuickItem::mousePressEvent(event);
+        return;
+    }
     bool hitSelection = false;
-    if (middlePress || toolType == AnnotationTool::SelectTool) {
-        if (middlePress) {
+    if (transientPress || toolType == AnnotationTool::SelectTool) {
+        if (transientPress) {
             if (d->document->d->history.pendingItem()) {
                 d->document->d->popCurrentItem();
             } else {
                 wrapper->commitChanges();
             }
-            d->middleSelecting = true;
-            d->ignoreLeftReleaseAfterMiddleInterrupt = event->buttons().testFlag(Qt::LeftButton);
+            d->document->deselectItem();
+            d->transientSelecting = true;
             if (d->rubberBandActive) {
                 d->rubberBand = {};
                 d->rubberBandActive = false;
@@ -400,7 +413,7 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
         const auto hits = d->document->itemsAt(transform.mapRect(forgivingRect));
         const auto hit = hits.value(0);
         hitSelection = hit != 0;
-        if (!middlePress && event->modifiers().testFlag(Qt::ShiftModifier)) {
+        if (!transientPress && event->modifiers().testFlag(Qt::ShiftModifier)) {
             d->document->toggleItemSelection(transform.mapRect(forgivingRect));
         } else if (hit && d->document->d->selectedIds.contains(hit)) {
             auto selection = d->document->d->selectionState();
@@ -408,7 +421,7 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
             d->document->d->setSelection(selection);
         } else if (hit) {
             d->document->selectLayer(hit);
-        } else if (!middlePress) {
+        } else if (!transientPress) {
             d->rubberBand = QRectF(pressPos, pressPos);
             d->rubberBandActive = true;
             Q_EMIT rubberBandChanged();
@@ -420,7 +433,8 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
         d->document->beginItem(d->lastDocumentPressPos);
     }
 
-    d->allowDraggingSelection = (middlePress || toolType == AnnotationTool::SelectTool) && hitSelection && wrapper->hasSelection();
+    d->allowDraggingSelection = (transientPress || toolType == AnnotationTool::SelectTool) && wrapper->hasSelection()
+        && (hitSelection || (transientPress && d->document->d->selectedIds.contains(d->document->selectedLayerId())));
 
     d->setHoveredMousePath({});
     d->setPressPosition(pressPos);
@@ -444,7 +458,7 @@ void AnnotationViewport::mouseMoveEvent(QMouseEvent *event)
     if (d->rubberBandActive) {
         d->rubberBand = QRectF(d->localPressPosition, mousePos).normalized();
         Q_EMIT rubberBandChanged();
-    } else if ((d->middleSelecting || tool->type() == AnnotationTool::SelectTool) && wrapper->hasSelection() && d->allowDraggingSelection) {
+    } else if ((d->transientSelecting || tool->type() == AnnotationTool::SelectTool) && wrapper->hasSelection() && d->allowDraggingSelection) {
         const auto documentMousePos = transform.map(mousePos);
         const auto delta = documentMousePos - d->lastDocumentMovePos;
         QMatrix4x4 matrix;
@@ -475,23 +489,13 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
 
-    if (event->button() == Qt::MiddleButton && d->middleSelecting) {
+    if (event->button() == Qt::RightButton && d->transientSelecting) {
         if (d->document->selectedItemWrapper()->hasSelection()) {
             d->document->commitSelectionTransform();
         }
-        d->middleSelecting = false;
+        d->transientSelecting = false;
         d->allowDraggingSelection = false;
         d->setPressed(false);
-        event->accept();
-        return;
-    }
-    if (event->button() == Qt::LeftButton && d->ignoreLeftReleaseAfterMiddleInterrupt) {
-        d->ignoreLeftReleaseAfterMiddleInterrupt = false;
-        if (d->rubberBandActive) {
-            d->rubberBand = {};
-            d->rubberBandActive = false;
-            Q_EMIT rubberBandChanged();
-        }
         event->accept();
         return;
     }
@@ -531,7 +535,7 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
 
 void AnnotationViewport::wheelEvent(QWheelEvent *event)
 {
-    if (d->shouldIgnoreInput() || !event->modifiers().testFlag(Qt::ControlModifier) || event->angleDelta().y() == 0) {
+    if (d->shouldIgnoreInput() || !event->modifiers().testFlag(Qt::AltModifier) || event->angleDelta().y() == 0) {
         QQuickItem::wheelEvent(event);
         return;
     }
@@ -610,6 +614,43 @@ void AnnotationViewport::keyReleaseEvent(QKeyEvent *event)
         event->setAccepted(d->acceptKeyReleaseEvents);
     }
     d->acceptKeyReleaseEvents = false;
+}
+
+QColor AnnotationViewport::voidTone() const
+{
+    return d->voidTone;
+}
+
+QColor AnnotationViewport::deriveVoidTone(const QImage &image)
+{
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0) {
+        return QColor(48, 48, 48);
+    }
+
+    quint64 luminanceSum = 0;
+    qsizetype sampleCount = 0;
+    auto sample = [&](int x, int y) {
+        const auto color = image.pixelColor(x, y);
+        luminanceSum += qGray(color.rgb());
+        ++sampleCount;
+    };
+    for (int x = 0; x < image.width(); ++x) {
+        sample(x, 0);
+        if (image.height() > 1) {
+            sample(x, image.height() - 1);
+        }
+    }
+    for (int y = 1; y + 1 < image.height(); ++y) {
+        sample(0, y);
+        if (image.width() > 1) {
+            sample(image.width() - 1, y);
+        }
+    }
+
+    constexpr int toneOffset = 24;
+    const int luminance = qRound(static_cast<qreal>(luminanceSum) / sampleCount);
+    const int tone = luminance >= toneOffset ? luminance - toneOffset : qMin(255, luminance + toneOffset);
+    return QColor(tone, tone, tone);
 }
 
 QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)

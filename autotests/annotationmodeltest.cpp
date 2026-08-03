@@ -24,8 +24,9 @@ private Q_SLOTS:
     void renderingAndHitTestingShareOrder();
     void canvasMetadataSurvivesLayerCreation();
     void effectsSampleLowerLayers();
-    void middleDragIsTransientSelect();
-    void controlWheelCyclesOverlapStacks();
+    void shiftRightDragIsTransientSelect();
+    void altWheelCyclesOverlapStacks();
+    void voidToneUsesCanvasBorder();
     void imageLayersRenderAndTransform();
     void canvasGrowthIsAtomicAndPixelAligned();
     void multiSelectionIsAtomicAndRestored();
@@ -83,9 +84,9 @@ static void sendMouse(TestViewport &viewport,
     }
 }
 
-static void sendControlWheel(TestViewport &viewport, const QPointF &position, int angleDelta)
+static void sendAltWheel(TestViewport &viewport, const QPointF &position, int angleDelta)
 {
-    QWheelEvent event(position, position, {}, {0, angleDelta}, Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+    QWheelEvent event(position, position, {}, {0, angleDelta}, Qt::NoButton, Qt::AltModifier, Qt::NoScrollPhase, false);
     viewport.wheelEvent(&event);
 }
 
@@ -249,7 +250,7 @@ void AnnotationModelTest::effectsSampleLowerLayers()
     }
 }
 
-void AnnotationModelTest::middleDragIsTransientSelect()
+void AnnotationModelTest::shiftRightDragIsTransientSelect()
 {
     AnnotationDocument document;
     QImage base(40, 40, QImage::Format_ARGB32_Premultiplied);
@@ -268,26 +269,25 @@ void AnnotationModelTest::middleDragIsTransientSelect()
     viewport.setViewportRect({0, 0, 40, 40});
     viewport.setDocument(&document);
 
-    sendMouse(viewport, QEvent::MouseButtonPress, {8, 8}, Qt::MiddleButton, Qt::MiddleButton);
+    sendMouse(viewport, QEvent::MouseButtonPress, {8, 8}, Qt::RightButton, Qt::RightButton, Qt::ShiftModifier);
     QCOMPARE(document.selectedLayerId(), layerId);
     QCOMPARE(document.tool()->type(), AnnotationTool::ArrowTool);
     QCOMPARE(document.undoStackDepth(), 1);
-    sendMouse(viewport, QEvent::MouseMove, {16, 16}, Qt::NoButton, Qt::MiddleButton);
-    sendMouse(viewport, QEvent::MouseButtonRelease, {16, 16}, Qt::MiddleButton, Qt::NoButton);
+    sendMouse(viewport, QEvent::MouseMove, {16, 16}, Qt::NoButton, Qt::RightButton, Qt::ShiftModifier);
+    sendMouse(viewport, QEvent::MouseButtonRelease, {16, 16}, Qt::RightButton, Qt::NoButton, Qt::ShiftModifier);
 
     QCOMPARE(document.tool()->type(), AnnotationTool::ArrowTool);
     QCOMPARE(document.undoStackDepth(), 2);
-    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::transparent));
-    QCOMPARE(document.renderToImage().pixelColor(16, 16), QColor(Qt::red));
+    QCOMPARE(document.selectionGeometryBounds().topLeft(), QPointF(12, 12));
 
     document.deselectItem();
-    sendMouse(viewport, QEvent::MouseButtonPress, {35, 35}, Qt::MiddleButton, Qt::MiddleButton);
-    sendMouse(viewport, QEvent::MouseButtonRelease, {35, 35}, Qt::MiddleButton, Qt::NoButton);
+    sendMouse(viewport, QEvent::MouseButtonPress, {35, 35}, Qt::RightButton, Qt::RightButton, Qt::ShiftModifier);
+    sendMouse(viewport, QEvent::MouseButtonRelease, {35, 35}, Qt::RightButton, Qt::NoButton, Qt::ShiftModifier);
     QCOMPARE(document.selectedLayerId(), LayerId{});
     QCOMPARE(document.undoStackDepth(), 2);
 }
 
-void AnnotationModelTest::controlWheelCyclesOverlapStacks()
+void AnnotationModelTest::altWheelCyclesOverlapStacks()
 {
     AnnotationDocument document;
     QImage base(64, 32, QImage::Format_ARGB32_Premultiplied);
@@ -306,22 +306,41 @@ void AnnotationModelTest::controlWheelCyclesOverlapStacks()
     viewport.setDocument(&document);
     document.selectLayer(leftTop);
 
-    sendControlWheel(viewport, {10, 10}, -120);
+    sendAltWheel(viewport, {10, 10}, -120);
     QCOMPARE(document.selectedLayerId(), leftBottom);
     QCOMPARE(viewport.overlapCycleCurrent(), 2);
     QCOMPARE(viewport.overlapCycleTotal(), 2);
-    sendControlWheel(viewport, {10, 10}, -120);
+    sendAltWheel(viewport, {10, 10}, -120);
     QCOMPARE(document.selectedLayerId(), leftTop);
     QCOMPARE(viewport.overlapCycleCurrent(), 1);
-    sendControlWheel(viewport, {10, 10}, 120);
+    sendAltWheel(viewport, {10, 10}, 120);
     QCOMPARE(document.selectedLayerId(), leftBottom);
 
-    sendControlWheel(viewport, {42, 10}, -120);
+    sendAltWheel(viewport, {42, 10}, -120);
     QCOMPARE(document.selectedLayerId(), rightTop);
     QCOMPARE(viewport.overlapCycleCurrent(), 1);
     QCOMPARE(viewport.overlapCycleTotal(), 2);
-    sendControlWheel(viewport, {42, 10}, -120);
+    sendAltWheel(viewport, {42, 10}, -120);
     QCOMPARE(document.selectedLayerId(), rightBottom);
+}
+
+void AnnotationModelTest::voidToneUsesCanvasBorder()
+{
+    QImage image(5, 5, QImage::Format_ARGB32_Premultiplied);
+    image.fill(QColor(250, 0, 0));
+    for (int x = 0; x < image.width(); ++x) {
+        image.setPixelColor(x, 0, QColor(120, 120, 120));
+        image.setPixelColor(x, image.height() - 1, QColor(120, 120, 120));
+    }
+    for (int y = 0; y < image.height(); ++y) {
+        image.setPixelColor(0, y, QColor(120, 120, 120));
+        image.setPixelColor(image.width() - 1, y, QColor(120, 120, 120));
+    }
+    QCOMPARE(AnnotationViewport::deriveVoidTone(image), QColor(96, 96, 96));
+
+    image.fill(QColor(8, 8, 8));
+    QCOMPARE(AnnotationViewport::deriveVoidTone(image), QColor(32, 32, 32));
+    QVERIFY(AnnotationViewport::deriveVoidTone(image) != image.pixelColor(0, 0));
 }
 
 void AnnotationModelTest::imageLayersRenderAndTransform()
