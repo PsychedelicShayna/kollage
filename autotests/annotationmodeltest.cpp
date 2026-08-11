@@ -47,6 +47,7 @@ private Q_SLOTS:
     void autoJoinSettingControlsRasterLayerPolicy();
     void selectionChangeCommitsWrapperEdits();
     void autoJoinDefaultsOff();
+    void degenerateRasterStrokeLeavesDocumentUsable();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -880,6 +881,42 @@ void AnnotationModelTest::autoJoinDefaultsOff()
 {
     AnnotationDocument document;
     QVERIFY(!document.autoJoinEnabled());
+}
+
+void AnnotationModelTest::degenerateRasterStrokeLeavesDocumentUsable()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+    document.setBaseImage(base);
+    QVERIFY(!document.autoJoinEnabled());
+
+    // A perfectly flat drag rounds to a zero-area flatten buffer. That failure must not skip
+    // finishPendingLayer(), because the pending item is a hard gate on every later annotation,
+    // undo and redo -- stranding it bricks the document.
+    document.tool()->setType(AnnotationTool::BlurTool);
+    document.beginItem({4, 8});
+    document.continueItem({20, 8});
+    document.finishItem();
+
+    // Discriminating assertion: if finishPendingLayer() was skipped, the stroke was never
+    // committed and History::m_pendingItem still gates the document, so the depth stays 0
+    // and undo/redo are refused outright.
+    QCOMPARE(document.undoStackDepth(), 1);
+
+    // The document must still accept new work.
+    const auto depthBefore = document.undoStackDepth();
+    const auto rectangle = drawRectangle(document, {4, 4, 10, 10}, Qt::red);
+    QVERIFY(rectangle != 0);
+    QCOMPARE(document.undoStackDepth(), depthBefore + 1);
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::red));
+
+    // ...and undo/redo must still work.
+    document.undo();
+    QCOMPARE(document.undoStackDepth(), depthBefore);
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::white));
+    document.redo();
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::red));
 }
 
 void AnnotationModelTest::screenshotLayerShipsLocked()

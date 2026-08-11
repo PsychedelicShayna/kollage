@@ -1271,23 +1271,26 @@ void AnnotationDocument::finishItem()
         const QSize pixelSize(qRound(bounds.width() * d->imageDpr), qRound(bounds.height() * d->imageDpr));
         auto pixels = defaultImage(pixelSize, d->imageDpr);
         const auto pendingIndex = d->history.layerStore().indexOf(currentItem->id);
-        if (pixels.isNull() || pendingIndex < 0) {
-            return;
-        }
-        QPainter painter(&pixels);
-        painter.translate(-bounds.topLeft());
-        d->paintAnnotations(&painter, bounds.toAlignedRect(), pendingIndex + 1, pendingIndex);
-        painter.end();
+        // A degenerate stroke (a perfectly flat drag rounds to a zero-area image) or a failed
+        // allocation must not skip finishPendingLayer() below: that call is the only thing that
+        // clears History::m_pendingItem, and leaving it set permanently blocks every future
+        // annotation, undo and redo. Keep the stroke as an ordinary layer instead.
+        if (!pixels.isNull() && pendingIndex >= 0) {
+            QPainter painter(&pixels);
+            painter.translate(-bounds.topLeft());
+            d->paintAnnotations(&painter, bounds.toAlignedRect(), pendingIndex + 1, pendingIndex);
+            painter.end();
 
-        currentItem->kind = LayerKind::Raster;
-        currentItem->traits() = {};
-        QPainterPath path;
-        path.addRect(bounds);
-        std::get<Traits::Geometry::Opt>(currentItem->traits()).emplace(path);
-        std::get<Traits::Interactive::Opt>(currentItem->traits()).emplace();
-        std::get<Traits::Visual::Opt>(currentItem->traits()).emplace();
-        std::get<Traits::Image::Opt>(currentItem->traits()).emplace(pixels);
-        Traits::initOptTuple(currentItem->traits());
+            currentItem->kind = LayerKind::Raster;
+            currentItem->traits() = {};
+            QPainterPath path;
+            path.addRect(bounds);
+            std::get<Traits::Geometry::Opt>(currentItem->traits()).emplace(path);
+            std::get<Traits::Interactive::Opt>(currentItem->traits()).emplace();
+            std::get<Traits::Visual::Opt>(currentItem->traits()).emplace();
+            std::get<Traits::Image::Opt>(currentItem->traits()).emplace(pixels);
+            Traits::initOptTuple(currentItem->traits());
+        }
     }
 
     const bool wasModified = d->history.isModified();
