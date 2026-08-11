@@ -28,12 +28,12 @@ test: build
 	ctest --test-dir $(BUILD_DIR) --output-on-failure
 
 package:
-	mkdir -p $(DIST_DIR)
+	mkdir -p $(DIST_DIR) $(BUILD_DIR)/makepkg
 	@if [ "$$(id -u)" = 0 ]; then \
 		echo "makepkg cannot run as root; building as $(BUILD_USER)"; \
-		sudo -u $(BUILD_USER) env PKGDEST="$(CURDIR)/$(DIST_DIR)" makepkg --force --noconfirm; \
+		sudo -u $(BUILD_USER) env PKGDEST="$(CURDIR)/$(DIST_DIR)" BUILDDIR="$(CURDIR)/$(BUILD_DIR)/makepkg" makepkg --force --noconfirm; \
 	else \
-		PKGDEST="$(CURDIR)/$(DIST_DIR)" makepkg --force --noconfirm; \
+		PKGDEST="$(CURDIR)/$(DIST_DIR)" BUILDDIR="$(CURDIR)/$(BUILD_DIR)/makepkg" makepkg --force --noconfirm; \
 	fi
 
 install: package
@@ -43,4 +43,4 @@ install: package
 	$(PACMAN) -U --noconfirm "$$pkg"
 
 clean:
-	rm -rf $(BUILD_DIR) $(DIST_DIR) pkg src
+	rm -rf $(BUILD_DIR) $(DIST_DIR)
