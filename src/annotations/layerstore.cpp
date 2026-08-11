@@ -126,7 +126,9 @@ bool LayerStore::update(const LayerRecord &layer)
     if (!current) {
         return false;
     }
+    const bool hidden = current->hidden;
     *current = layer;
+    current->hidden = hidden;
     return true;
 }
 
@@ -173,6 +175,13 @@ LayerModel::LayerModel(AnnotationDocument *document)
             Q_EMIT dataChanged(index(0), index(rowCount() - 1), {LayerLockedRole, ContentLockedRole, PropertyLockedRole});
         }
     });
+    connect(document, &AnnotationDocument::layerVisibilityChanged, this, [this](LayerId id) {
+        const auto zIndex = m_document->d->history.layerStore().indexOf(id);
+        if (zIndex >= 0) {
+            const auto row = rowCount() - zIndex - 1;
+            Q_EMIT dataChanged(index(row), index(row), {HiddenRole, SelectedRole, PrimaryRole});
+        }
+    });
 }
 
 int LayerModel::rowCount(const QModelIndex &parent) const
@@ -210,6 +219,8 @@ QVariant LayerModel::data(const QModelIndex &index, int role) const
         return layer->contentLocked;
     case PropertyLockedRole:
         return layer->propertyLocked;
+    case HiddenRole:
+        return layer->hidden;
     default:
         return {};
     }
@@ -227,5 +238,6 @@ QHash<int, QByteArray> LayerModel::roleNames() const
         {LayerLockedRole, "layerLocked"},
         {ContentLockedRole, "contentLocked"},
         {PropertyLockedRole, "propertyLocked"},
+        {HiddenRole, "hidden"},
     };
 }

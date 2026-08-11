@@ -60,6 +60,8 @@ class KOLLAGE_EXPORT AnnotationDocument : public QObject
     Q_PROPERTY(QString mergeSelectionError READ mergeSelectionError NOTIFY selectionChanged)
     Q_PROPERTY(LayerModel *layerModel READ layerModel CONSTANT)
     Q_PROPERTY(bool autoJoinEnabled READ autoJoinEnabled WRITE setAutoJoinEnabled NOTIFY autoJoinEnabledChanged)
+    Q_PROPERTY(bool transformActive READ transformActive NOTIFY transformActiveChanged)
+    Q_PROPERTY(int layerCount READ layerCount NOTIFY layerCountChanged)
 
     /*!
      * \qmlproperty int AnnotationDocument::redoStackDepth
@@ -254,6 +256,7 @@ public:
     void continueItem(const QPointF &point, AnnotationDocument::ContinueOptions options = ContinueOption::NoOptions);
     void finishItem();
     LayerModel *layerModel() const;
+    int layerCount() const;
     bool autoJoinEnabled() const;
     void setAutoJoinEnabled(bool enabled);
 
@@ -275,6 +278,9 @@ public:
     Q_INVOKABLE void toggleLayerSelection(LayerId id);
     Q_INVOKABLE void applySelectionTransform(const QMatrix4x4 &matrix);
     Q_INVOKABLE bool commitSelectionTransform();
+    Q_INVOKABLE bool beginSelectionTransform();
+    Q_INVOKABLE void cancelSelectionTransform();
+    bool transformActive() const;
     QVariantList selectedLayerIds() const;
     LayerId primaryLayerId() const;
     bool hasMultipleSelection() const;
@@ -293,10 +299,12 @@ public:
     Q_INVOKABLE void sendToBack(LayerId id);
     Q_INVOKABLE bool moveLayer(LayerId id, qsizetype destinationIndex);
     Q_INVOKABLE LayerId createRasterLayer();
+    Q_INVOKABLE void rasterizeLayer(LayerId id);
 
     Q_INVOKABLE bool isLayerLocked(LayerId id) const;
     Q_INVOKABLE bool isContentLocked(LayerId id) const;
     Q_INVOKABLE bool isPropertyLocked(LayerId id) const;
+    Q_INVOKABLE void setLayerHidden(LayerId id, bool hidden);
     Q_INVOKABLE void setLayerLocked(LayerId id, bool locked);
     Q_INVOKABLE void setContentLocked(LayerId id, bool locked);
     Q_INVOKABLE void setPropertyLocked(LayerId id, bool locked);
@@ -304,10 +312,14 @@ Q_SIGNALS:
     void selectedItemWrapperChanged();
     void selectionChanged();
     void selectionGeometryChanged();
+    void transformActiveChanged();
     void autoJoinEnabledChanged();
     void autoJoinRejected(const QString &message);
     void undoStackDepthChanged();
     void layerLocksChanged();
+    void layerCountChanged();
+    void layerVisibilityChanged(LayerId id);
+    void rasterizeRequired(LayerId id);
     void canvasBackgroundChanged();
     void layersAboutToReset();
     void layersReset();

@@ -36,7 +36,12 @@ private Q_SLOTS:
     void pushingLayersGrowsCanvas();
     void reselectingAnObjectExposesItsProperties();
     void layerModelTracksSelectionAndReorder();
-    void autoJoinPreservesTargetAndUndoGranularity();
+    void rasterToolsBurnIntoRasterLayers();
+    void smartToolsCreateLayers();
+    void hiddenLayersAreInert();
+    void emptyRasterLayerHasNoGeometry();
+    void rasterizingEnablesRasterTools();
+    void autoJoinDefaultsOff();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -236,7 +241,8 @@ void AnnotationModelTest::effectsSampleLowerLayers()
         QImage base(24, 24, QImage::Format_ARGB32_Premultiplied);
         base.fill(Qt::transparent);
         document.setBaseImage(base);
-        drawRectangle(document, {1, 1, 22, 22}, Qt::red);
+        const auto effectTarget = drawRectangle(document, {1, 1, 22, 22}, Qt::red);
+        document.rasterizeLayer(effectTarget);
         document.tool()->setType(tool);
         document.tool()->setStrength(1);
         document.beginItem({4, 4});
@@ -487,12 +493,23 @@ void AnnotationModelTest::multiSelectionIsAtomicAndRestored()
     QCOMPARE(selectedIds(document), QList<LayerId>({middle, left}));
     QCOMPARE(document.primaryLayerId(), middle);
 
+    // Plain select only selects. Dragging without a transform session must not move
+    // anything; moving is a transform and needs Ctrl+T to open one.
     const auto beforeMove = document.selectionGeometryBounds();
     const auto depthBeforeMove = document.undoStackDepth();
     sendMouse(viewport, QEvent::MouseButtonPress, {24, 6}, Qt::LeftButton, Qt::LeftButton);
     sendMouse(viewport, QEvent::MouseMove, {28, 11}, Qt::NoButton, Qt::LeftButton);
+    QCOMPARE(document.selectionGeometryBounds(), beforeMove);
+    sendMouse(viewport, QEvent::MouseButtonRelease, {28, 11}, Qt::LeftButton, Qt::NoButton);
+    QCOMPARE(document.undoStackDepth(), depthBeforeMove);
+
+    document.beginSelectionTransform();
+    QVERIFY(document.transformActive());
+    sendMouse(viewport, QEvent::MouseButtonPress, {24, 6}, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(viewport, QEvent::MouseMove, {28, 11}, Qt::NoButton, Qt::LeftButton);
     QCOMPARE(document.selectionGeometryBounds(), beforeMove.translated(4, 5));
     sendMouse(viewport, QEvent::MouseButtonRelease, {28, 11}, Qt::LeftButton, Qt::NoButton);
+    document.commitSelectionTransform();
     QCOMPARE(document.undoStackDepth(), depthBeforeMove + 1);
     document.undo();
     QCOMPARE(document.selectionGeometryBounds(), beforeMove);
@@ -580,18 +597,6 @@ void AnnotationModelTest::contiguousMergeIsPixelExactAndUndoable()
     QVERIFY(nonContiguous.canMergeSelection());
     nonContiguous.undo();
     QVERIFY(!nonContiguous.canMergeSelection());
-
-    AnnotationDocument backdropDependent;
-    backdropDependent.setBaseImage(base);
-    backdropDependent.tool()->setType(AnnotationTool::BlurTool);
-    backdropDependent.tool()->setStrength(1);
-    backdropDependent.beginItem({4, 4});
-    backdropDependent.continueItem({24, 24});
-    backdropDependent.finishItem();
-    drawRectangle(backdropDependent, {8, 8, 8, 8}, Qt::blue);
-    backdropDependent.selectItems({0, 0, 30, 30});
-    QVERIFY(!backdropDependent.canMergeSelection());
-    QCOMPARE(backdropDependent.mergeSelectionError(), QStringLiteral("Merge requires contiguous layers without backdrop-dependent effects."));
 }
 
 void AnnotationModelTest::layerModelTracksSelectionAndReorder()
@@ -632,47 +637,101 @@ void AnnotationModelTest::layerModelTracksSelectionAndReorder()
     QCOMPARE(document.primaryLayerId(), raster);
 }
 
-void AnnotationModelTest::autoJoinPreservesTargetAndUndoGranularity()
+void AnnotationModelTest::rasterToolsBurnIntoRasterLayers()
 {
     AnnotationDocument document;
-    QImage base(40, 40, QImage::Format_ARGB32_Premultiplied);
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
     base.fill(Qt::transparent);
     document.setBaseImage(base);
-    const auto target = drawRectangle(document, {2, 2, 20, 20}, Qt::red);
-    const auto depthBefore = document.undoStackDepth();
-    document.setAutoJoinEnabled(true);
-    drawRectangle(document, {8, 8, 20, 20}, Qt::green);
+    const auto raster = document.createRasterLayer();
+    const auto count = document.layerCount();
+    document.tool()->setType(AnnotationTool::FreehandTool);
+    document.tool()->setStrokeColor(Qt::red);
+    document.tool()->setStrokeWidth(4);
+    document.beginItem({4, 4});
+    document.continueItem({20, 20});
+    document.finishItem();
+    QCOMPARE(document.layerCount(), count);
+    QCOMPARE(document.primaryLayerId(), raster);
+    QVERIFY(document.renderToImage().pixelColor(12, 12).alpha() > 0);
+}
 
-    QCOMPARE(document.layerModel()->rowCount(), 2);
-    QCOMPARE(document.primaryLayerId(), target);
-    QCOMPARE(document.undoStackDepth(), depthBefore + 1);
-    QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::green));
-    QCOMPARE(document.layerModel()->data(document.layerModel()->index(0), LayerModel::LabelRole).toString(), QStringLiteral("Raster"));
+void AnnotationModelTest::smartToolsCreateLayers()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto count = document.layerCount();
+    drawRectangle(document, {4, 4, 12, 12}, Qt::red);
+    QCOMPARE(document.layerCount(), count + 1);
+}
 
-    document.undo();
-    QCOMPARE(document.layerModel()->rowCount(), 2);
-    QCOMPARE(document.primaryLayerId(), target);
-    QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::red));
-    document.redo();
-    QCOMPARE(document.layerModel()->rowCount(), 2);
-    QCOMPARE(document.primaryLayerId(), target);
-    QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::green));
+void AnnotationModelTest::hiddenLayersAreInert()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto id = drawRectangle(document, {4, 4, 12, 12}, Qt::red);
+    const auto depth = document.undoStackDepth();
+    document.setLayerHidden(id, true);
+    QCOMPARE(document.undoStackDepth(), depth);
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::transparent));
+    QVERIFY(!document.itemsAt({8, 8, 0, 0}).contains(id));
+    document.selectLayer(id);
+    QCOMPARE(document.primaryLayerId(), LayerId{});
+    document.setLayerHidden(id, false);
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::red));
+    QVERIFY(document.itemsAt({8, 8, 0, 0}).contains(id));
+}
 
-    AnnotationDocument disabled;
-    disabled.setBaseImage(base);
-    drawRectangle(disabled, {2, 2, 10, 10}, Qt::red);
-    drawRectangle(disabled, {12, 12, 10, 10}, Qt::blue);
-    QCOMPARE(disabled.layerModel()->rowCount(), 3);
+void AnnotationModelTest::emptyRasterLayerHasNoGeometry()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto id = document.createRasterLayer();
+    QVERIFY(id);
+    QVERIFY(document.itemsAt({0, 0, 32, 32}).isEmpty());
+    QVERIFY(document.selectionPath().isEmpty());
+    QVERIFY(document.selectionBounds().isEmpty());
+}
 
-    // With only the locked screenshot underneath there is nothing to join into,
-    // so the stroke silently becomes its own layer instead of being rejected.
-    AnnotationDocument unjoinable;
-    unjoinable.setBaseImage(base);
-    unjoinable.setAutoJoinEnabled(true);
-    QSignalSpy rejectionSpy(&unjoinable, &AnnotationDocument::autoJoinRejected);
-    drawRectangle(unjoinable, {2, 2, 10, 10}, Qt::red);
-    QCOMPARE(rejectionSpy.count(), 0);
-    QCOMPARE(unjoinable.layerModel()->rowCount(), 2);
+void AnnotationModelTest::rasterizingEnablesRasterTools()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto id = drawRectangle(document, {2, 2, 24, 24}, Qt::white);
+    const auto before = document.renderToImage();
+    QSignalSpy required(&document, &AnnotationDocument::rasterizeRequired);
+    document.tool()->setType(AnnotationTool::FreehandTool);
+    document.tool()->setStrokeColor(Qt::red);
+    document.tool()->setStrokeWidth(4);
+    document.beginItem({4, 4});
+    document.continueItem({20, 20});
+    document.finishItem();
+    QCOMPARE(required.count(), 1);
+    QCOMPARE(required.first().first().toULongLong(), id);
+    QCOMPARE(document.renderToImage(), before);
+
+    document.rasterizeLayer(id);
+    const auto row = document.layerModel()->index(0);
+    QCOMPARE(document.layerModel()->data(row, LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
+    document.beginItem({4, 4});
+    document.continueItem({20, 20});
+    document.finishItem();
+    QCOMPARE(document.layerCount(), 2);
+    QCOMPARE(document.renderToImage().pixelColor(12, 12), QColor(Qt::red));
+}
+
+void AnnotationModelTest::autoJoinDefaultsOff()
+{
+    AnnotationDocument document;
+    QVERIFY(!document.autoJoinEnabled());
 }
 
 void AnnotationModelTest::screenshotLayerShipsLocked()
@@ -701,14 +760,28 @@ void AnnotationModelTest::screenshotLayerShipsLocked()
     document.setLayerLocked(screenshot, false);
     QVERIFY(document.isLayerLocked(screenshot));
 
-    // Unlocking the content lets a stroke burn into the screenshot instead of stacking on it.
+    // Shapes stay smart objects even with auto-join on: joining is for raster-acting
+    // tools, and a rectangle the user can still edit must never be flattened for them.
     document.setContentLocked(screenshot, false);
     document.deselectItem();
     document.setAutoJoinEnabled(true);
     drawRectangle(document, {4, 4, 10, 10}, Qt::blue);
-    QCOMPARE(model->rowCount(), 1);
+    QCOMPARE(model->rowCount(), 2);
     QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::blue));
     QCOMPARE(document.renderToImage().pixelColor(28, 28), QColor(Qt::red));
+
+    document.undo();
+    QCOMPARE(model->rowCount(), 1);
+
+    // A raster-acting tool does burn into the unlocked screenshot rather than stacking.
+    document.selectLayer(screenshot);
+    document.tool()->setType(AnnotationTool::FreehandTool);
+    document.tool()->setStrokeColor(Qt::blue);
+    document.tool()->setStrokeWidth(4);
+    document.beginItem({6, 6});
+    document.continueItem({10, 10});
+    document.finishItem();
+    QCOMPARE(model->rowCount(), 1);
 
     document.undo();
     QCOMPARE(model->rowCount(), 1);

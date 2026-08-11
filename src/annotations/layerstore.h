@@ -12,6 +12,7 @@
 #include <QtTypes>
 #include <memory>
 #include <optional>
+#include <qqmlintegration.h>
 #include <variant>
 class AnnotationDocument;
 
@@ -32,6 +33,27 @@ enum class LayerKind {
     Raster,
 };
 
+namespace LayerKindQml
+{
+Q_NAMESPACE
+QML_NAMED_ELEMENT(LayerKind)
+enum Value {
+    Freehand = static_cast<int>(LayerKind::Freehand),
+    Highlighter = static_cast<int>(LayerKind::Highlighter),
+    Line = static_cast<int>(LayerKind::Line),
+    Arrow = static_cast<int>(LayerKind::Arrow),
+    Rectangle = static_cast<int>(LayerKind::Rectangle),
+    Ellipse = static_cast<int>(LayerKind::Ellipse),
+    Blur = static_cast<int>(LayerKind::Blur),
+    Pixelate = static_cast<int>(LayerKind::Pixelate),
+    Text = static_cast<int>(LayerKind::Text),
+    Number = static_cast<int>(LayerKind::Number),
+    Image = static_cast<int>(LayerKind::Image),
+    Raster = static_cast<int>(LayerKind::Raster),
+};
+Q_ENUM_NS(Value)
+}
+
 struct KOLLAGE_EXPORT LayerRecord {
     using shared_ptr = std::shared_ptr<LayerRecord>;
     using const_shared_ptr = std::shared_ptr<const LayerRecord>;
@@ -46,6 +68,8 @@ struct KOLLAGE_EXPORT LayerRecord {
     bool contentLocked = false;
     // Property lock: the layer's properties, including its position, cannot be changed.
     bool propertyLocked = false;
+    // Visibility is view state and is intentionally not tracked in document history.
+    bool hidden = false;
     Traits::OptTuple m_traits;
 
     bool operator==(const LayerRecord &other) const = default;
@@ -92,6 +116,7 @@ public:
         LayerLockedRole,
         ContentLockedRole,
         PropertyLockedRole,
+        HiddenRole,
     };
     Q_ENUM(Role)
 

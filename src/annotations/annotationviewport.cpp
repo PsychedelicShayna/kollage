@@ -438,8 +438,8 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
         d->document->beginItem(d->lastDocumentPressPos);
     }
 
-    d->allowDraggingSelection = (transientPress || toolType == AnnotationTool::SelectTool) && wrapper->hasSelection()
-        && (hitSelection || (transientPress && d->document->d->selectedIds.contains(d->document->selectedLayerId())));
+    d->allowDraggingSelection = (d->transientSelecting || d->document->transformActive()) && wrapper->hasSelection()
+        && (hitSelection || (d->transientSelecting && d->document->d->selectedIds.contains(d->document->selectedLayerId())));
 
     d->setHoveredMousePath({});
     d->setPressPosition(pressPos);
@@ -463,7 +463,7 @@ void AnnotationViewport::mouseMoveEvent(QMouseEvent *event)
     if (d->rubberBandActive) {
         d->rubberBand = QRectF(d->localPressPosition, mousePos).normalized();
         Q_EMIT rubberBandChanged();
-    } else if ((d->transientSelecting || tool->type() == AnnotationTool::SelectTool) && wrapper->hasSelection() && d->allowDraggingSelection) {
+    } else if ((d->transientSelecting || d->document->transformActive()) && wrapper->hasSelection() && d->allowDraggingSelection) {
         const auto documentMousePos = transform.map(mousePos);
         const auto delta = documentMousePos - d->lastDocumentMovePos;
         QMatrix4x4 matrix;
@@ -529,7 +529,7 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
         && !d->document->isCurrentItemValid()) {
         d->document->d->popCurrentItem();
     } else if (toolType == AnnotationTool::SelectTool && wrapper->hasSelection()) {
-        d->document->commitSelectionTransform();
+        // Selection and transform remain active until clicking another layer or pressing Enter/Escape.
     } else if (!selectedOptions.testFlag(AnnotationTool::TextOption)) {
         d->document->deselectItem();
     }
@@ -593,10 +593,17 @@ void AnnotationViewport::keyPressEvent(QKeyEvent *event)
     const auto toolType = d->document->tool()->type();
     if (wrapper->hasSelection()) {
         if (event->matches(QKeySequence::Cancel)) {
-            d->document->deselectItem();
-            if (!d->document->isCurrentItemValid()) {
-                d->document->d->popCurrentItem();
+            if (d->document->transformActive()) {
+                d->document->cancelSelectionTransform();
+            } else {
+                d->document->deselectItem();
+                if (!d->document->isCurrentItemValid()) {
+                    d->document->d->popCurrentItem();
+                }
             }
+            event->accept();
+        } else if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) && d->document->transformActive()) {
+            d->document->commitSelectionTransform();
             event->accept();
         } else if (event->matches(QKeySequence::Delete) //
                    && toolType == AnnotationTool::SelectTool //

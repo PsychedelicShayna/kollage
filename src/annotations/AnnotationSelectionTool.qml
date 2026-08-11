@@ -61,6 +61,7 @@ AnimatedLoader {
             }
             containsMode: Outline.FillContains
             HoverHandler {
+                enabled: root.document.transformActive
                 cursorShape: Qt.SizeAllCursor
             }
         }
@@ -77,7 +78,8 @@ AnimatedLoader {
             y: relativeYForEdges(parent, edges)
                 + yOffsetForEdges(strokeWidth, edges)
 
-            visible: root.document.selectedItem.hasSelection
+            visible: root.document.transformActive
+                && root.document.selectedItem.hasSelection
                 && (root.document.selectedItem.options & AnnotationTool.NumberOption) === 0
                 && (!root.document.multipleSelection || (edges & (Qt.LeftEdge | Qt.RightEdge)) !== 0
                     && (edges & (Qt.TopEdge | Qt.BottomEdge)) !== 0)
@@ -124,8 +126,6 @@ AnimatedLoader {
                 onActiveChanged: if (active) {
                     lastDocumentPos = Utils.sceneToDocumentPoint(centroid.scenePressPosition, root.viewport)
                     effectiveEdges = handle.edges
-                } else {
-                    root.document.commitSelectionTransform()
                 }
             }
         }

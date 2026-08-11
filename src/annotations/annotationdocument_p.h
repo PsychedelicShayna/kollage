@@ -79,7 +79,10 @@ public:
     QList<LayerId> selectedIds;
     LayerId primaryId = 0;
     QHash<LayerId, HistoryItem::shared_ptr> groupTempItems;
+    bool transformActive = false;
     bool autoJoinEnabled = false;
+    bool creationInProgress = false;
+    int reportedLayerCount = 0;
     LayerId autoJoinTargetId = 0;
     void insertBaseLayer(const QImage &image, const QRectF &rect);
     History history;
