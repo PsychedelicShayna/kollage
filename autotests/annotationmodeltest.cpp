@@ -41,6 +41,11 @@ private Q_SLOTS:
     void hiddenLayersAreInert();
     void emptyRasterLayerHasNoGeometry();
     void rasterizingEnablesRasterTools();
+    void propertyLockedLayersCannotTransform();
+    void contentLockedSmartLayersCannotRasterize();
+    void undoCancelsActiveTransform();
+    void autoJoinSettingControlsRasterLayerPolicy();
+    void selectionChangeCommitsWrapperEdits();
     void autoJoinDefaultsOff();
 };
 
@@ -644,6 +649,7 @@ void AnnotationModelTest::rasterToolsBurnIntoRasterLayers()
     base.fill(Qt::transparent);
     document.setBaseImage(base);
     const auto raster = document.createRasterLayer();
+    document.setAutoJoinEnabled(true);
     const auto count = document.layerCount();
     document.tool()->setType(AnnotationTool::FreehandTool);
     document.tool()->setStrokeColor(Qt::red);
@@ -720,12 +726,154 @@ void AnnotationModelTest::rasterizingEnablesRasterTools()
 
     document.rasterizeLayer(id);
     const auto row = document.layerModel()->index(0);
+    document.setAutoJoinEnabled(true);
     QCOMPARE(document.layerModel()->data(row, LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
     document.beginItem({4, 4});
     document.continueItem({20, 20});
     document.finishItem();
     QCOMPARE(document.layerCount(), 2);
     QCOMPARE(document.renderToImage().pixelColor(12, 12), QColor(Qt::red));
+}
+
+void AnnotationModelTest::propertyLockedLayersCannotTransform()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto first = drawRectangle(document, {2, 2, 8, 8}, Qt::red);
+    const auto second = drawRectangle(document, {14, 2, 8, 8}, Qt::blue);
+    document.setPropertyLocked(first, true);
+    document.setPropertyLocked(second, true);
+    const auto depth = document.undoStackDepth();
+
+    document.selectLayer(first);
+    QVERIFY(selectedIds(document).isEmpty());
+    QVERIFY(!document.beginSelectionTransform());
+    QMatrix4x4 translation;
+    translation.translate(5, 5);
+    document.applySelectionTransform(translation);
+    QVERIFY(!document.commitSelectionTransform());
+    QCOMPARE(document.undoStackDepth(), depth);
+
+    document.toggleLayerSelection(first);
+    document.toggleLayerSelection(second);
+    QVERIFY(selectedIds(document).isEmpty());
+    QVERIFY(!document.beginSelectionTransform());
+    document.applySelectionTransform(translation);
+    QVERIFY(!document.commitSelectionTransform());
+    QCOMPARE(document.undoStackDepth(), depth);
+    QCOMPARE(document.renderToImage().pixelColor(4, 4), QColor(Qt::red));
+    QCOMPARE(document.renderToImage().pixelColor(16, 4), QColor(Qt::blue));
+}
+
+void AnnotationModelTest::contentLockedSmartLayersCannotRasterize()
+{
+    AnnotationDocument document;
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+    document.setBaseImage(base);
+    const auto id = drawRectangle(document, {2, 2, 20, 20}, Qt::white);
+    auto *model = document.layerModel();
+    auto kindForId = [model, id] {
+        for (int row = 0; row < model->rowCount(); ++row) {
+            const auto index = model->index(row);
+            if (model->data(index, LayerModel::LayerIdRole).toULongLong() == id) {
+                return model->data(index, LayerModel::KindRole).toInt();
+            }
+        }
+        return -1;
+    };
+    const auto originalKind = kindForId();
+    const auto originalBounds = document.selectionGeometryBounds();
+    document.setContentLocked(id, true);
+
+    document.rasterizeLayer(id);
+    QCOMPARE(kindForId(), originalKind);
+    QCOMPARE(document.selectionGeometryBounds(), originalBounds);
+
+    document.setAutoJoinEnabled(true);
+    QSignalSpy required(&document, &AnnotationDocument::rasterizeRequired);
+    document.tool()->setType(AnnotationTool::FreehandTool);
+    document.tool()->setStrokeWidth(4);
+    document.beginItem({4, 4});
+    QCOMPARE(required.count(), 0);
+    document.continueItem({10, 10});
+    document.finishItem();
+    QCOMPARE(kindForId(), originalKind);
+    QCOMPARE(document.layerCount(), 3);
+}
+
+void AnnotationModelTest::undoCancelsActiveTransform()
+{
+    AnnotationDocument document;
+    drawRectangle(document, {2, 2, 8, 8}, Qt::red);
+    const auto original = document.selectionGeometryBounds();
+    QVERIFY(document.beginSelectionTransform());
+    QMatrix4x4 committedMove;
+    committedMove.translate(6, 0);
+    document.applySelectionTransform(committedMove);
+    QVERIFY(document.commitSelectionTransform());
+    QCOMPARE(document.selectionGeometryBounds(), original.translated(6, 0));
+
+    QVERIFY(document.beginSelectionTransform());
+    QMatrix4x4 previewMove;
+    previewMove.translate(0, 7);
+    document.applySelectionTransform(previewMove);
+    QVERIFY(document.transformActive());
+    document.undo();
+    QVERIFY(!document.transformActive());
+    QCOMPARE(document.selectionGeometryBounds(), original);
+}
+
+void AnnotationModelTest::autoJoinSettingControlsRasterLayerPolicy()
+{
+    auto drawStroke = [](AnnotationDocument &document) {
+        document.tool()->setType(AnnotationTool::FreehandTool);
+        document.tool()->setStrokeColor(Qt::red);
+        document.tool()->setStrokeWidth(4);
+        document.beginItem({4, 4});
+        document.continueItem({20, 20});
+        document.finishItem();
+    };
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::transparent);
+
+    AnnotationDocument joined;
+    joined.setBaseImage(base);
+    const auto joinedTarget = joined.createRasterLayer();
+    const auto joinedCount = joined.layerCount();
+    joined.setAutoJoinEnabled(true);
+    drawStroke(joined);
+    QCOMPARE(joined.layerCount(), joinedCount);
+    QCOMPARE(joined.primaryLayerId(), joinedTarget);
+    QCOMPARE(joined.layerModel()->data(joined.layerModel()->index(0), LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
+
+    AnnotationDocument separate;
+    separate.setBaseImage(base);
+    separate.createRasterLayer();
+    const auto separateCount = separate.layerCount();
+    separate.setAutoJoinEnabled(false);
+    drawStroke(separate);
+    QCOMPARE(separate.layerCount(), separateCount + 1);
+    QCOMPARE(separate.layerModel()->data(separate.layerModel()->index(0), LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
+}
+
+void AnnotationModelTest::selectionChangeCommitsWrapperEdits()
+{
+    AnnotationDocument document;
+    const auto first = drawRectangle(document, {2, 2, 8, 8}, Qt::red);
+    const auto second = drawRectangle(document, {14, 2, 8, 8}, Qt::blue);
+    document.selectLayer(first);
+    const auto depth = document.undoStackDepth();
+    document.selectedItemWrapper()->setFillColor(Qt::green);
+
+    document.selectLayer(second);
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    QCOMPARE(document.renderToImage().pixelColor(4, 4), QColor(Qt::green));
+    QCOMPARE(document.primaryLayerId(), second);
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(4, 4), QColor(Qt::red));
 }
 
 void AnnotationModelTest::autoJoinDefaultsOff()
@@ -795,6 +943,7 @@ void AnnotationModelTest::screenshotLayerShipsLocked()
     auto *manualModel = manual.layerModel();
     const auto manualScreenshot = manualModel->data(manualModel->index(0), LayerModel::LayerIdRole).toULongLong();
     const auto stroke = drawRectangle(manual, {4, 4, 10, 10}, Qt::green);
+    manual.setPropertyLocked(manualScreenshot, false);
     manual.selectLayer(stroke);
     manual.toggleLayerSelection(manualScreenshot);
     QCOMPARE(selectedIds(manual), QList<LayerId>({stroke, manualScreenshot}));
@@ -804,16 +953,16 @@ void AnnotationModelTest::screenshotLayerShipsLocked()
     QVERIFY(manual.canMergeSelection());
     QCOMPARE(manual.mergeSelectedItems(), manualScreenshot);
     QCOMPARE(manualModel->rowCount(), 1);
-    // The surviving layer is still the screenshot: same id, still guarded and position-frozen.
+    // The surviving layer is still the screenshot: same id and deletion guard.
     QVERIFY(manual.isLayerLocked(manualScreenshot));
-    QVERIFY(manual.isPropertyLocked(manualScreenshot));
+    QVERIFY(!manual.isPropertyLocked(manualScreenshot));
     QCOMPARE(manual.renderToImage().pixelColor(8, 8), QColor(Qt::green));
     manual.undo();
     QCOMPARE(manualModel->rowCount(), 2);
     QVERIFY(manual.isLayerLocked(manualScreenshot));
     manual.redo();
     QCOMPARE(manualModel->rowCount(), 1);
-    QVERIFY(manual.isPropertyLocked(manualScreenshot));
+    QVERIFY(!manual.isPropertyLocked(manualScreenshot));
     QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::red));
 }
 

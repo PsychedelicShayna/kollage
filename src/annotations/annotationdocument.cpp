@@ -786,7 +786,8 @@ void AnnotationDocumentPrivate::setSelection(const SelectionState &requested, bo
     const auto &layers = history.layerStore().layers();
     for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
         const auto &layer = *it;
-        if (layer && !layer->hidden && requested.ids.contains(layer->id) && (Traits::canBeVisible(layer->traits()) || layer->kind == LayerKind::Raster)) {
+        if (layer && !layer->hidden && !layer->propertyLocked && requested.ids.contains(layer->id)
+            && (Traits::canBeVisible(layer->traits()) || layer->kind == LayerKind::Raster)) {
             selection.ids.append(layer->id);
         }
     }
@@ -809,6 +810,12 @@ void AnnotationDocumentPrivate::setSelection(const SelectionState &requested, bo
         setRepaintRegion(item->renderRect());
     }
     groupTempItems.clear();
+    // Flush a pending wrapper edit only for a genuine, user-driven selection change.
+    // History restores (undo/redo) reach here with updateHistory == false; committing
+    // then would re-apply the very edit the undo just reverted.
+    if (updateHistory) {
+        selectedItemWrapper->commitChanges();
+    }
     selectedItemWrapper->d->reset();
     selectedIds = selection.ids;
     primaryId = selection.primary;
@@ -851,6 +858,7 @@ void AnnotationDocument::undo()
     } else if (canvasChanged) {
         d->setCanvas(canvas.rect, canvas.dpr);
     }
+    cancelSelectionTransform();
     d->restoreHistorySelection();
     if (const auto text = std::get<Traits::Text::Opt>(currentItem->traits()); text && text->index() == Traits::Text::Number) {
         d->tool->setNumber(std::get<Traits::Text::Number>(text.value()));
@@ -882,6 +890,7 @@ void AnnotationDocument::redo()
     } else if (canvasChanged) {
         d->setCanvas(canvas.rect, canvas.dpr);
     }
+    cancelSelectionTransform();
     d->restoreHistorySelection();
     if (const auto text = std::get<Traits::Text::Opt>(nextItem->traits()); text && text->index() == Traits::Text::Number) {
         d->tool->setNumber(std::get<Traits::Text::Number>(text.value()) + 1);
@@ -910,32 +919,47 @@ void AnnotationDocument::beginItem(const QPointF &point)
     const bool rasterActing =
         isAnyOfToolType(toolType, AnnotationTool::FreehandTool, AnnotationTool::HighlighterTool, AnnotationTool::BlurTool, AnnotationTool::PixelateTool);
     if (rasterActing) {
-        auto target = d->selectedIds.size() == 1 ? d->history.layerStore().find(d->selectedIds.front()) : nullptr;
-        if (target && target->kind != LayerKind::Raster) {
-            Q_EMIT rasterizeRequired(target->id);
+        const auto &store = d->history.layerStore();
+        const auto selectedId = d->selectedIds.size() == 1 ? d->selectedIds.front() : 0;
+        const auto selected = selectedId ? store.find(selectedId) : nullptr;
+        const bool selectedIsBase = selectedId && store.indexOf(selectedId) == 0;
+        // Painting onto an editable smart object (shape/text/image above the base) must
+        // rasterize it first. The base image and existing raster layers take paint
+        // directly. This guard is independent of auto-join, which only decides whether a
+        // stroke merges into a target or becomes its own layer.
+        if (selected && selected->kind != LayerKind::Raster && !selectedIsBase && !selected->contentLocked) {
+            Q_EMIT rasterizeRequired(selected->id);
             return;
         }
-        if (!target && d->selectedIds.isEmpty()) {
-            const auto &layers = d->history.layerStore().layers();
-            for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
-                if (*it && !(*it)->hidden && (*it)->kind == LayerKind::Raster && !(*it)->contentLocked) {
-                    target = *it;
-                    break;
+        const auto paintable = [](const LayerRecord::shared_ptr &layer, qsizetype index) {
+            return layer && !layer->hidden && !layer->contentLocked //
+                && (layer->kind == LayerKind::Raster || index == 0);
+        };
+        if (d->autoJoinEnabled) {
+            LayerRecord::shared_ptr target;
+            if (selected && paintable(selected, store.indexOf(selectedId))) {
+                target = selected;
+            } else if (!selected) {
+                const auto &layers = store.layers();
+                for (qsizetype i = layers.size() - 1; i >= 0; --i) {
+                    if (paintable(layers[i], i)) {
+                        target = layers[i];
+                        break;
+                    }
                 }
             }
+            // No paintable layer (only the locked base, or a locked smart selection):
+            // give the stroke a fresh raster layer to accumulate into.
+            if (!target) {
+                target = store.find(createRasterLayer());
+            }
+            if (!target) {
+                return;
+            }
+            d->autoJoinTargetId = target->id;
         }
-        // The screenshot ships content-locked, so a document can legitimately have no
-        // raster layer that accepts paint. Raster tools no longer make layers of their
-        // own, so without this they would silently do nothing; give them a fresh raster
-        // layer to accumulate into instead.
-        if (!target || target->contentLocked) {
-            const auto created = createRasterLayer();
-            target = d->history.layerStore().find(created);
-        }
-        if (!target) {
-            return;
-        }
-        d->autoJoinTargetId = target->id;
+        // With auto-join off, autoJoinTargetId stays 0 and finishItem turns the stroke
+        // into its own raster layer.
     }
 
     // if the last item was not valid, discard it (for instance a rectangle with 0 size)
@@ -1177,6 +1201,9 @@ void AnnotationDocument::finishItem()
     if (!d->creationInProgress || !d->tool->isCreationTool() || !item || !Traits::canBeVisible(item->traits())) {
         return;
     }
+    const auto toolType = d->tool->type();
+    const bool rasterActing =
+        isAnyOfToolType(toolType, AnnotationTool::FreehandTool, AnnotationTool::HighlighterTool, AnnotationTool::BlurTool, AnnotationTool::PixelateTool);
     d->creationInProgress = false;
 
     Traits::initOptTuple(item->traits());
@@ -1239,6 +1266,29 @@ void AnnotationDocument::finishItem()
         }
     }
     d->autoJoinTargetId = 0;
+    if (rasterActing && !d->autoJoinEnabled) {
+        const QRectF bounds = snapOutward(currentItem->renderRect(), d->imageDpr);
+        const QSize pixelSize(qRound(bounds.width() * d->imageDpr), qRound(bounds.height() * d->imageDpr));
+        auto pixels = defaultImage(pixelSize, d->imageDpr);
+        const auto pendingIndex = d->history.layerStore().indexOf(currentItem->id);
+        if (pixels.isNull() || pendingIndex < 0) {
+            return;
+        }
+        QPainter painter(&pixels);
+        painter.translate(-bounds.topLeft());
+        d->paintAnnotations(&painter, bounds.toAlignedRect(), pendingIndex + 1, pendingIndex);
+        painter.end();
+
+        currentItem->kind = LayerKind::Raster;
+        currentItem->traits() = {};
+        QPainterPath path;
+        path.addRect(bounds);
+        std::get<Traits::Geometry::Opt>(currentItem->traits()).emplace(path);
+        std::get<Traits::Interactive::Opt>(currentItem->traits()).emplace();
+        std::get<Traits::Visual::Opt>(currentItem->traits()).emplace();
+        std::get<Traits::Image::Opt>(currentItem->traits()).emplace(pixels);
+        Traits::initOptTuple(currentItem->traits());
+    }
 
     const bool wasModified = d->history.isModified();
     const auto result = d->history.finishPendingLayer();
@@ -1659,6 +1709,10 @@ bool AnnotationDocument::commitSelectionTransform()
     if (growsCanvas) {
         transaction.deltas.append(ResizeCanvas{d->canvasState(), grownCanvas});
     }
+    if (transaction.deltas.isEmpty()) {
+        d->groupTempItems.clear();
+        return false;
+    }
     const auto result = d->history.commit(std::move(transaction));
     if (!result.undoListChanged) {
         d->groupTempItems.clear();
@@ -1741,7 +1795,7 @@ void AnnotationDocument::rasterizeLayer(LayerId id)
 {
     const auto source = d->history.layerStore().find(id);
     const auto index = d->history.layerStore().indexOf(id);
-    if (!source || index < 0 || source->kind == LayerKind::Raster || !source->visibleTraits()) {
+    if (!source || index < 0 || source->kind == LayerKind::Raster || source->contentLocked || !source->visibleTraits()) {
         return;
     }
 

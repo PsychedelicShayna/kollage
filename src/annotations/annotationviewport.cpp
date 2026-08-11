@@ -57,6 +57,7 @@ public:
     void setHovered(bool hovered);
     void setPressPosition(const QPointF &point);
     void setPressed(bool pressed);
+    void cancelPointerGesture();
     void setAnyPressed();
     void setHoveredMousePath(const QPainterPath &path);
     void setCursorForToolType();
@@ -139,6 +140,7 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
         return;
     }
 
+    d->cancelPointerGesture();
     if (d->document) {
         disconnect(d->document, nullptr, this, nullptr);
     }
@@ -173,10 +175,16 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
         }
         update();
     };
-    connect(doc, &AnnotationDocument::repaintNeeded, this, repaint);
-    connect(doc->tool(), &AnnotationTool::typeChanged, this, [this] {
-        d->setCursorForToolType();
-    });
+    if (doc) {
+        connect(doc, &AnnotationDocument::repaintNeeded, this, repaint);
+        connect(doc->tool(), &AnnotationTool::typeChanged, this, [this] {
+            d->setCursorForToolType();
+            if (d->document->tool()->isNoTool()) {
+                d->cancelPointerGesture();
+            }
+        });
+    }
+    d->setCursorForToolType();
     Q_EMIT documentChanged();
     update();
 }
@@ -240,6 +248,18 @@ void AnnotationViewportPrivate::setPressed(bool pressed)
     isPressed = pressed;
     Q_EMIT q->pressedChanged();
     setAnyPressed();
+}
+
+void AnnotationViewportPrivate::cancelPointerGesture()
+{
+    setPressed(false);
+    transientSelecting = false;
+    allowDraggingSelection = false;
+    if (rubberBandActive) {
+        rubberBand = {};
+        rubberBandActive = false;
+        Q_EMIT q->rubberBandChanged();
+    }
 }
 
 bool AnnotationViewport::isAnyPressed() const
@@ -490,6 +510,7 @@ void AnnotationViewport::mouseMoveEvent(QMouseEvent *event)
 void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
 {
     if (d->shouldIgnoreInput() || event->button() & ~acceptedMouseButtons()) {
+        d->cancelPointerGesture();
         QQuickItem::mouseReleaseEvent(event);
         return;
     }
@@ -735,6 +756,9 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
 
 void AnnotationViewport::itemChange(ItemChange change, const ItemChangeData &value)
 {
+    if (change == ItemEnabledHasChanged && !value.boolValue) {
+        d->cancelPointerGesture();
+    }
     if (change == ItemDevicePixelRatioHasChanged) {
         d->repaintBaseImage = true;
         d->repaintAnnotations = true;
