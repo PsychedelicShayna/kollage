@@ -924,7 +924,15 @@ void AnnotationDocument::beginItem(const QPointF &point)
                 }
             }
         }
+        // The screenshot ships content-locked, so a document can legitimately have no
+        // raster layer that accepts paint. Raster tools no longer make layers of their
+        // own, so without this they would silently do nothing; give them a fresh raster
+        // layer to accumulate into instead.
         if (!target || target->contentLocked) {
+            const auto created = createRasterLayer();
+            target = d->history.layerStore().find(created);
+        }
+        if (!target) {
             return;
         }
         d->autoJoinTargetId = target->id;
