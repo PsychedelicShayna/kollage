@@ -774,6 +774,13 @@ void AnnotationDocumentPrivate::setSelection(const SelectionState &requested, bo
     }
     selection.primary = selection.ids.contains(requested.primary) ? requested.primary : selection.ids.value(0);
     if (!force && selection == selectionState() && groupTempItems.isEmpty()) {
+        // Finishing an item resets the wrapper while the selection ids stay put, so an
+        // unchanged selection can still be out of step: re-arm it before bailing out,
+        // otherwise the selected object reports no editable properties.
+        const auto primary = history.layerStore().find(selection.primary);
+        if (primary && !selectedItemWrapper->d->selectedItem.lock()) {
+            selectedItemWrapper->d->setSelectedItem(primary);
+        }
         if (updateHistory) {
             history.setSelectionState(selection);
         }

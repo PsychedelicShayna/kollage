@@ -34,6 +34,7 @@ private Q_SLOTS:
     void contiguousMergeIsPixelExactAndUndoable();
     void screenshotLayerShipsLocked();
     void pushingLayersGrowsCanvas();
+    void reselectingAnObjectExposesItsProperties();
     void layerModelTracksSelectionAndReorder();
     void autoJoinPreservesTargetAndUndoGranularity();
 };
@@ -768,6 +769,33 @@ void AnnotationModelTest::pushingLayersGrowsCanvas()
     document.undo();
     QCOMPARE(document.canvasRect(), canvasBefore);
     QCOMPARE(document.undoStackDepth(), depthBefore);
+}
+
+void AnnotationModelTest::reselectingAnObjectExposesItsProperties()
+{
+    AnnotationDocument document;
+    QImage base(40, 40, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+    document.setBaseImage(base);
+    const auto rectangle = drawRectangle(document, {4, 4, 16, 16}, Qt::red);
+
+    // Finishing an item clears the wrapper while the id stays selected, so the object used
+    // to report no editable properties until something else was selected first.
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.selectLayer(rectangle);
+    QVERIFY(document.selectedItemWrapper()->hasSelection());
+    QVERIFY(document.selectedItemWrapper()->options() & AnnotationTool::StrokeOption);
+    QVERIFY(document.selectedItemWrapper()->options() & AnnotationTool::FillOption);
+
+    // Editing through the wrapper reaches the layer and is undoable.
+    const auto depthBefore = document.undoStackDepth();
+    document.selectedItemWrapper()->setFillColor(Qt::green);
+    QVERIFY(document.selectedItemWrapper()->commitChanges());
+    QCOMPARE(document.undoStackDepth(), depthBefore + 1);
+    QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::green));
+
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(10, 10), QColor(Qt::red));
 }
 
 void AnnotationModelTest::canvasGrowthIsAtomicAndPixelAligned()
