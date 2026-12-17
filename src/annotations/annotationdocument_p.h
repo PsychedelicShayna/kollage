@@ -41,6 +41,9 @@ public:
     // Whether the wrapped layer's text may change (D32 content and layer lock).
     bool canEditContent() const;
     void notifyAllProperties();
+    // Apply an already origin-resolved transform to the preview; matrix is what it adds to the
+    // wrapper's accumulated transform.
+    void applyPreview(const QTransform &applied, const QMatrix4x4 &matrix);
 };
 
 class AnnotationDocumentPrivate
@@ -128,6 +131,9 @@ public:
     // A text object waiting to be joined once its editing ends (D29).
     LayerId deferredJoinId = 0;
     PaintPlan deferredJoinPlan;
+    // The eraser stroke being drawn (D26). It never enters the layer stack: it previews as a hole
+    // in creationPlan's target only, and on release its pixels are cleared from that target.
+    HistoryItem::shared_ptr eraserStroke;
     History history;
 
     void insertBaseLayer(const QImage &image, const QRectF &rect);
@@ -190,6 +196,17 @@ public:
     // Burn an already recorded layer according to plan (deferred text auto-join).
     bool joinRecordedLayer(LayerId id, const PaintPlan &plan);
     void runDeferredJoin();
+    // D26 for the eraser: an explicit target as for paint, otherwise the topmost paintable Raster
+    // layer anywhere in the stack. Refusals emit and return nullopt.
+    std::optional<PaintPlan> resolveEraseTarget();
+    void beginErase(const QPointF &point);
+    // Clear the stroke's pixels from the target as one undo step. False when nothing changed.
+    bool finishErase(LayerId targetId);
+    // D34: while a transform or placement session is open, the canvas shown may already be grown
+    // past the committed one (history.canvasState()). These grow it to contain the preview, or put
+    // it back when the session ends without being recorded.
+    bool growCanvasToPreview();
+    void restoreCommittedCanvas();
     // Render the layers [first, end) within bounds into a new image; null on allocation failure.
     QImage bakeRange(qsizetype first, qsizetype end, const QRectF &bounds) const;
     static void makeRaster(LayerRecord &layer, const QRectF &bounds, const QImage &pixels);
@@ -225,7 +242,9 @@ public:
     // Composite the base image and layers below the given exclusive index.
     QImage rangeImage(qsizetype endLayer, bool committed = false) const;
 
-    bool addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas = std::nullopt, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
+    bool addItem(const HistoryItem::shared_ptr &item,
+                 const std::optional<CanvasState> &canvas = std::nullopt,
+                 const std::optional<QMatrix4x4> &newTransform = std::nullopt);
     bool reorderLayer(LayerId id, qsizetype index);
 
     // Repaint if rect size is more than 0x0 and intersects with the canvas.

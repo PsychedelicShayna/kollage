@@ -117,6 +117,8 @@ AnimatedLoader {
                     lastDocumentPos = documentPoint(mouse)
                     effectiveEdges = handle.edges
                 }
+                // D34: a released handle grows the canvas shown to contain the result.
+                onReleased: root.document.growCanvasToSelection()
                 onPositionChanged: (mouse) => {
                     if (!pressed || !root.showTransform) {
                         return

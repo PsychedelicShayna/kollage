@@ -90,6 +90,41 @@ QPainterPath arrowHead(const QLineF &mainLine, qreal strokeWidth);
 // Build the document-space shape from the authored anchor and update Text::layoutRect.
 QPainterPath createTextPath(OptTuple &traits);
 
+// Upright glyphs stacked top to bottom, one column per text line, columns advancing left to
+// right (D35). Rendering, shadows, bounds and the text editor all use this one layout, so the
+// caret and selection always sit on the glyphs that are drawn. Coordinates are relative to the
+// top-left of Text::layoutRect; positions are UTF-16 offsets into the text.
+struct VerticalTextLayout {
+    struct Cell {
+        QRectF rect;
+        qsizetype start = 0;
+        qsizetype end = 0;
+    };
+    struct Column {
+        qsizetype firstCell = 0;
+        qsizetype cellCount = 0;
+        // The UTF-16 range of the text line, without its line break.
+        qsizetype start = 0;
+        qsizetype end = 0;
+    };
+    qreal columnWidth = 0;
+    qreal rowHeight = 0;
+    QSizeF size;
+    QList<Cell> cells;
+    QList<Column> columns;
+
+    // The position whose caret is nearest to the point.
+    qsizetype positionAt(const QPointF &point) const;
+    // The cell box whose top edge is the caret for this position.
+    QRectF cursorRect(qsizetype position) const;
+    // One rectangle per column touched by [from, to).
+    QList<QRectF> selectionRects(qsizetype from, qsizetype to) const;
+};
+VerticalTextLayout verticalTextLayout(const QFont &font, const QString &text);
+
+// Draw a text trait into its layoutRect in either orientation. The caller sets pen and font.
+void drawText(QPainter *painter, const Text &text);
+
 // Get the stroke path based on the available traits.
 QPainterPath createStrokePath(const OptTuple &traits, const QPen *otherPen = nullptr);
 
@@ -299,11 +334,18 @@ struct Text : public std::variant<QString, int> {
         NPos = std::variant_npos
     };
     int textFlags() const;
+    enum Orientation {
+        Horizontal,
+        Vertical,
+    };
     QBrush brush{Qt::NoBrush};
     QFont font{};
     // Authored text bounds and the mapping from authored to current document coordinates.
     QRectF layoutRect;
     QTransform transform;
+    // Only strings have an orientation; a number stamp is always drawn upright and centred.
+    // Last, so the positional construction Text(value, brush, font) keeps working.
+    Orientation orientation = Horizontal;
     QString text() const;
 };
 

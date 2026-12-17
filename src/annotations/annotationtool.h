@@ -86,6 +86,11 @@ class KOLLAGE_EXPORT AnnotationTool : public QObject
     Q_PROPERTY(bool shadow READ hasShadow WRITE setShadow RESET resetShadow NOTIFY shadowChanged)
     Q_PROPERTY(QRectF geometry READ geometry WRITE setGeometry RESET resetGeometry NOTIFY geometryChanged)
     Q_PROPERTY(qreal aspectRatio READ aspectRatio WRITE setAspectRatio RESET resetAspectRatio NOTIFY aspectRatioChanged)
+    /*!
+     * \qmlproperty TextOrientation AnnotationTool::textOrientation
+     * The orientation new text objects are created with. Changing it never touches existing text.
+     */
+    Q_PROPERTY(TextOrientation textOrientation READ textOrientation WRITE setTextOrientation RESET resetTextOrientation NOTIFY textOrientationChanged)
 
 public:
     /*!
@@ -103,8 +108,9 @@ public:
      * \value BlurTool
      * \value PixelateTool
      * \value TextTool
-     * \value NumberTool
      * \value ImageTool
+     * \value DiamondTool
+     * \value EraserTool
      * \value NTools
      */
     enum Tool {
@@ -124,9 +130,24 @@ public:
         TextTool,
         NumberTool,
         ImageTool,
+        // Appended so that persisted tool numbers keep their meaning.
+        DiamondTool,
+        EraserTool,
         NTools,
     };
     Q_ENUM(Tool)
+
+    /*!
+     * \qmlproperty enumeration AnnotationTool::TextOrientation
+     * \value HorizontalText Lines run left to right, one below the other.
+     * \value VerticalText Upright glyphs stacked top to bottom, one column per line, columns
+     *        advancing left to right.
+     */
+    enum TextOrientation {
+        HorizontalText,
+        VerticalText,
+    };
+    Q_ENUM(TextOrientation)
 
     /*!
      * \qmlproperty enumeration AnnotationTool::Option
@@ -220,6 +241,10 @@ public:
     void setAspectRatio(qreal ratio);
     void resetAspectRatio();
 
+    TextOrientation textOrientation() const;
+    void setTextOrientation(TextOrientation orientation);
+    void resetTextOrientation();
+
 Q_SIGNALS:
     void typeChanged();
     void optionsChanged();
@@ -233,6 +258,7 @@ Q_SIGNALS:
     void shadowChanged(bool hasShadow);
     void geometryChanged(const QRectF &rect);
     void aspectRatioChanged(qreal ratio);
+    void textOrientationChanged();
 
 private:
     std::unique_ptr<AnnotationToolPrivate> d;

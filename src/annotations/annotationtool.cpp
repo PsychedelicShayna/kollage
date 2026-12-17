@@ -52,6 +52,7 @@ public:
     int number = 1;
     QRectF cropGeometry;
     qreal cropAspectRatio = 0;
+    AnnotationTool::TextOrientation textOrientation = AnnotationTool::HorizontalText;
 };
 
 // Default value macros
@@ -126,6 +127,7 @@ AnnotationTool::AnnotationTool(QObject *parent)
     : QObject(parent)
     , d(std::make_unique<AnnotationToolPrivate>())
 {
+    d->textOrientation = static_cast<TextOrientation>(AnnotationConfig::textOrientation());
 }
 
 AnnotationTool::~AnnotationTool()
@@ -239,9 +241,11 @@ bool AnnotationTool::isCreationTool() const
     case LineTool:
     case ArrowTool:
     case RectangleTool:
+    case DiamondTool:
     case EllipseTool:
     case BlurTool:
     case PixelateTool:
+    case EraserTool:
     case TextTool:
     case NumberTool:
         return true;
@@ -257,6 +261,7 @@ bool AnnotationTool::isRasterTool() const
     case HighlighterTool:
     case BlurTool:
     case PixelateTool:
+    case EraserTool:
         return true;
     default:
         return false;
@@ -282,12 +287,16 @@ constexpr AnnotationTool::Options AnnotationToolPrivate::optionsForType(Annotati
     case ArrowTool:
         return {StrokeOption, ShadowOption, TransformOption};
     case RectangleTool:
+    case DiamondTool:
     case EllipseTool:
         return {StrokeOption, ShadowOption, FillOption, TransformOption};
     case BlurTool:
         return {StrengthOption, TransformOption};
     case PixelateTool:
         return {StrengthOption, TransformOption};
+    case EraserTool:
+        // Only the width applies: an eraser has no colour.
+        return StrokeOption;
     case TextTool:
         return {FontOption, TextOption, ShadowOption, TranslateOption};
     case NumberTool:
@@ -312,7 +321,9 @@ constexpr int AnnotationToolPrivate::defaultStrokeWidthForType(AnnotationTool::T
         DEFAULT_STROKE_WIDTH(Line)
         DEFAULT_STROKE_WIDTH(Arrow)
         DEFAULT_STROKE_WIDTH(Rectangle)
+        DEFAULT_STROKE_WIDTH(Diamond)
         DEFAULT_STROKE_WIDTH(Ellipse)
+        DEFAULT_STROKE_WIDTH(Eraser)
     default:
         return 0;
     }
@@ -331,8 +342,12 @@ int AnnotationToolPrivate::strokeWidthForType(AnnotationTool::Tool type) const
         return AnnotationConfig::arrowStrokeWidth();
     case RectangleTool:
         return AnnotationConfig::rectangleStrokeWidth();
+    case DiamondTool:
+        return AnnotationConfig::diamondStrokeWidth();
     case EllipseTool:
         return AnnotationConfig::ellipseStrokeWidth();
+    case EraserTool:
+        return AnnotationConfig::eraserStrokeWidth();
     default:
         return 0;
     }
@@ -356,7 +371,9 @@ void AnnotationToolPrivate::setStrokeWidthForType(int width, AnnotationTool::Too
         SET_STROKE_WIDTH(Line)
         SET_STROKE_WIDTH(Arrow)
         SET_STROKE_WIDTH(Rectangle)
+        SET_STROKE_WIDTH(Diamond)
         SET_STROKE_WIDTH(Ellipse)
+        SET_STROKE_WIDTH(Eraser)
     default:
         break;
     }
@@ -380,6 +397,7 @@ constexpr QColor AnnotationToolPrivate::defaultStrokeColorForType(AnnotationTool
         DEFAULT_STROKE_COLOR(Line)
         DEFAULT_STROKE_COLOR(Arrow)
         DEFAULT_STROKE_COLOR(Rectangle)
+        DEFAULT_STROKE_COLOR(Diamond)
         DEFAULT_STROKE_COLOR(Ellipse)
     default:
         return Qt::transparent;
@@ -399,6 +417,8 @@ QColor AnnotationToolPrivate::strokeColorForType(AnnotationTool::Tool type) cons
         return AnnotationConfig::arrowStrokeColor();
     case RectangleTool:
         return AnnotationConfig::rectangleStrokeColor();
+    case DiamondTool:
+        return AnnotationConfig::diamondStrokeColor();
     case EllipseTool:
         return AnnotationConfig::ellipseStrokeColor();
     default:
@@ -408,7 +428,7 @@ QColor AnnotationToolPrivate::strokeColorForType(AnnotationTool::Tool type) cons
 
 void AnnotationTool::setStrokeColor(const QColor &color)
 {
-    if (!d->options.testFlag(Option::StrokeOption) || strokeColor() == color) {
+    if (!d->options.testFlag(Option::StrokeOption) || d->type == EraserTool || strokeColor() == color) {
         return;
     }
 
@@ -424,6 +444,7 @@ void AnnotationToolPrivate::setStrokeColorForType(const QColor &color, Annotatio
         SET_STROKE_COLOR(Line)
         SET_STROKE_COLOR(Arrow)
         SET_STROKE_COLOR(Rectangle)
+        SET_STROKE_COLOR(Diamond)
         SET_STROKE_COLOR(Ellipse)
     default:
         break;
@@ -444,6 +465,7 @@ constexpr QColor AnnotationToolPrivate::defaultFillColorForType(AnnotationTool::
 {
     switch (type) {
         DEFAULT_FILL_COLOR(Rectangle)
+        DEFAULT_FILL_COLOR(Diamond)
         DEFAULT_FILL_COLOR(Ellipse)
         DEFAULT_FILL_COLOR(Number)
     default:
@@ -456,6 +478,8 @@ QColor AnnotationToolPrivate::fillColorForType(AnnotationTool::Tool type) const
     switch (type) {
     case RectangleTool:
         return AnnotationConfig::rectangleFillColor();
+    case DiamondTool:
+        return AnnotationConfig::diamondFillColor();
     case EllipseTool:
         return AnnotationConfig::ellipseFillColor();
     case NumberTool:
@@ -479,6 +503,7 @@ void AnnotationToolPrivate::setFillColorForType(const QColor &color, AnnotationT
 {
     switch (type) {
         SET_FILL_COLOR(Rectangle)
+        SET_FILL_COLOR(Diamond)
         SET_FILL_COLOR(Ellipse)
         SET_FILL_COLOR(Number)
     default:
@@ -674,6 +699,8 @@ bool AnnotationToolPrivate::typeHasShadow(AnnotationTool::Tool type) const
         return AnnotationConfig::arrowShadow();
     case RectangleTool:
         return AnnotationConfig::rectangleShadow();
+    case DiamondTool:
+        return AnnotationConfig::diamondShadow();
     case EllipseTool:
         return AnnotationConfig::ellipseShadow();
     case TextTool:
@@ -697,6 +724,7 @@ void AnnotationToolPrivate::setTypeHasShadow(AnnotationTool::Tool type, bool sha
         SET_SHADOW(Line)
         SET_SHADOW(Arrow)
         SET_SHADOW(Rectangle)
+        SET_SHADOW(Diamond)
         SET_SHADOW(Ellipse)
         SET_SHADOW(Text)
         SET_SHADOW(Number)
@@ -802,6 +830,29 @@ void AnnotationTool::setAspectRatio(qreal ratio)
 void AnnotationTool::resetAspectRatio()
 {
     setAspectRatio(0);
+}
+
+AnnotationTool::TextOrientation AnnotationTool::textOrientation() const
+{
+    return d->textOrientation;
+}
+
+void AnnotationTool::setTextOrientation(TextOrientation orientation)
+{
+    if (d->textOrientation == orientation) {
+        return;
+    }
+    // The setting is shared by every document, but each tool keeps its own value: a change in
+    // one document must not silently change what the next text object in another one becomes.
+    // The persisted value only seeds tools created later.
+    d->textOrientation = orientation;
+    AnnotationConfig::setTextOrientation(orientation);
+    Q_EMIT textOrientationChanged();
+}
+
+void AnnotationTool::resetTextOrientation()
+{
+    setTextOrientation(HorizontalText);
 }
 
 #include <moc_annotationtool.cpp>

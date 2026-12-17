@@ -244,7 +244,7 @@ public:
             // setOpacity disables sub-pixel text antialiasing, but we don't need sub-pixel AA here.
             p.setOpacity(alpha * textTrait->brush.color().alphaF());
             p.setTransform(textTrait->transform, true);
-            p.drawText(textTrait->layoutRect, textTrait->textFlags(), textTrait->text());
+            Traits::drawText(&p, *textTrait);
         }
         p.end();
         const int radius = qRound(Traits::Shadow::radius * devicePixelRatio);

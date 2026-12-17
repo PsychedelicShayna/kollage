@@ -62,6 +62,8 @@ class KOLLAGE_EXPORT AnnotationViewport : public QQuickItem
      * \qmlproperty QPainterPath AnnotationViewport::hoveredMousePath
      */
     Q_PROPERTY(QPainterPath hoveredMousePath READ hoveredMousePath NOTIFY hoveredMousePathChanged)
+    // The layer whose hoveredMousePath is shown, so hosts can compare identity rather than shape.
+    Q_PROPERTY(qulonglong hoveredLayerId READ hoveredLayerId NOTIFY hoveredMousePathChanged)
     Q_PROPERTY(int overlapCycleCurrent READ overlapCycleCurrent NOTIFY overlapCycleFeedbackChanged)
     Q_PROPERTY(int overlapCycleTotal READ overlapCycleTotal NOTIFY overlapCycleFeedbackChanged)
     Q_PROPERTY(QRectF rubberBand READ rubberBand NOTIFY rubberBandChanged)
@@ -90,6 +92,7 @@ public:
 
     /// Hovered mouse interaction path in non-transformed logical document coordinates
     QPainterPath hoveredMousePath() const;
+    qulonglong hoveredLayerId() const;
 
     int overlapCycleCurrent() const;
     int overlapCycleTotal() const;

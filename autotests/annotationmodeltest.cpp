@@ -13,6 +13,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
+#include <QtMath>
 
 #include <memory>
 #include <vector>
@@ -81,6 +82,10 @@ private Q_SLOTS:
     void hiddenLayersCannotTransform();
     void undoAfterClearKeepsOrientation();
     void locksAreIndependent();
+    void diamondIsAnEditableShape();
+    void eraserClearsOnlyItsRasterTarget();
+    void verticalTextUsesUprightColumns();
+    void fittingAndScalingArePlacementPreviews();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -277,25 +282,38 @@ void AnnotationModelTest::canvasMetadataSurvivesLayerCreation()
 
 void AnnotationModelTest::effectsSampleLowerLayers()
 {
+    // One-pixel red and blue stripes: any real blur or pixelation mixes neighbouring columns,
+    // while a no-op leaves every pixel pure red or pure blue.
+    QImage stripes(32, 32, QImage::Format_ARGB32_Premultiplied);
+    for (int y = 0; y < stripes.height(); ++y) {
+        for (int x = 0; x < stripes.width(); ++x) {
+            stripes.setPixelColor(x, y, x % 2 ? Qt::blue : Qt::red);
+        }
+    }
+    const auto mixed = [](const QColor &color) {
+        return color.alpha() == 255 && color.red() > 60 && color.blue() > 60;
+    };
     for (const auto tool : {AnnotationTool::BlurTool, AnnotationTool::PixelateTool}) {
         AnnotationDocument document;
-        QImage base(24, 24, QImage::Format_ARGB32_Premultiplied);
-        base.fill(Qt::transparent);
-        document.setBaseImage(base);
-        const auto effectTarget = drawRectangle(document, {1, 1, 22, 22}, Qt::red);
-        document.rasterizeLayer(effectTarget);
+        document.setBaseImage(stripes);
         document.tool()->setType(tool);
         document.tool()->setStrength(1);
         document.beginItem({4, 4});
-        document.continueItem({20, 20});
+        document.continueItem({28, 28});
         document.finishItem();
         const auto rendered = document.renderToImage();
         QVERIFY(!rendered.isNull());
-        const auto center = rendered.pixelColor(12, 12);
-        QCOMPARE(center.alpha(), 255);
-        QVERIFY(center.red() > 200);
-        QVERIFY(center.green() < 20);
-        QVERIFY(center.blue() < 20);
+        // Outside the effect the stripes are untouched.
+        QCOMPARE(rendered.pixelColor(1, 1), QColor(Qt::blue));
+        QCOMPARE(rendered.pixelColor(2, 1), QColor(Qt::red));
+        // Inside, what lies below has been sampled and changed.
+        QVERIFY2(mixed(rendered.pixelColor(16, 20)), qPrintable(rendered.pixelColor(16, 20).name()));
+        if (tool == AnnotationTool::PixelateTool) {
+            // A red and a blue column inside one 16 px block become the same block colour.
+            QCOMPARE(rendered.pixelColor(17, 20), rendered.pixelColor(16, 20));
+        } else {
+            QVERIFY2(mixed(rendered.pixelColor(17, 20)), qPrintable(rendered.pixelColor(17, 20).name()));
+        }
     }
 }
 
@@ -2459,6 +2477,348 @@ void AnnotationModelTest::undoAfterClearKeepsOrientation()
     QCOMPARE(document.renderToImage().pixelColor(5, 10), QColor(Qt::red));
     document.undo();
     QCOMPARE(document.renderToImage(), cleared);
+}
+
+// D19/C1: a Diamond is a smart object with Rectangle's options, its own layer kind and a true
+// diamond outline, so neither its pixels nor its hit area are a rectangle's.
+void AnnotationModelTest::diamondIsAnEditableShape()
+{
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({120, 100}, Qt::transparent));
+    auto *tool = document.tool();
+    tool->setType(AnnotationTool::RectangleTool);
+    const auto rectangleOptions = tool->options();
+    tool->setType(AnnotationTool::DiamondTool);
+    QCOMPARE(tool->options(), rectangleOptions);
+    QVERIFY(tool->isCreationTool());
+    QVERIFY(!tool->isRasterTool());
+    tool->setStrokeWidth(4);
+    tool->setStrokeColor(Qt::blue);
+    tool->setFillColor(Qt::red);
+    tool->setShadow(false);
+    // Dragged up and left: the outline still spans the normalised box.
+    document.beginItem({100, 90});
+    document.continueItem({20, 10});
+    document.finishItem();
+    const auto id = document.selectedLayerId();
+    QVERIFY(id);
+    QCOMPARE(document.layerModel()->index(0).data(LayerModel::KindRole).toInt(), int(LayerKind::Diamond));
+    QCOMPARE(document.layerModel()->index(0).data(LayerModel::LabelRole).toString(), QStringLiteral("Diamond"));
+    const auto image = document.renderToImage();
+    QCOMPARE(image.pixelColor(60, 50), QColor(Qt::red));
+    // (40, 30) lies on the edge from the top vertex to the left one.
+    QCOMPARE(image.pixelColor(40, 30), QColor(Qt::blue));
+    // A rectangle would cover its corners; a diamond leaves them empty and unpickable.
+    QCOMPARE(image.pixelColor(23, 13).alpha(), 0);
+    QVERIFY(document.itemsAt({23, 13, 1, 1}).isEmpty());
+    QCOMPARE(document.itemsAt({60, 50, 1, 1}), QList<LayerId>{id});
+
+    // Re-selected, every property stays editable and the edit is one undo step.
+    document.deselectItem();
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.selectLayer(id);
+    auto *selected = document.selectedItemWrapper();
+    QVERIFY(selected->options() & AnnotationTool::FillOption);
+    QVERIFY(selected->options() & AnnotationTool::ShadowOption);
+    const auto depth = document.undoStackDepth();
+    selected->setFillColor(Qt::green);
+    QVERIFY(selected->commitChanges());
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    QCOMPARE(document.renderToImage().pixelColor(60, 50), QColor(Qt::green));
+    document.undo();
+    QCOMPARE(document.renderToImage(), image);
+
+    // Shift makes it square, Ctrl draws it from its centre, as for a rectangle.
+    document.deselectItem();
+    document.tool()->setType(AnnotationTool::DiamondTool);
+    document.beginItem({60, 50});
+    document.continueItem({80, 60}, AnnotationDocument::ContinueOption::Snap | AnnotationDocument::ContinueOption::CenterResize);
+    document.finishItem();
+    QCOMPARE(document.selectionGeometryBounds(), QRectF(40, 30, 40, 40));
+}
+
+// A white image whose palette also holds transparency: QPainter cannot paint into Indexed8.
+static QImage palettedWhite(const QSize &size)
+{
+    QImage image(size, QImage::Format_Indexed8);
+    image.setColorTable({qRgb(255, 255, 255), qRgba(0, 0, 0, 0)});
+    image.fill(0);
+    return image;
+}
+
+// D26: the eraser clears pixels of exactly one raster target, as one undo step, and never
+// becomes a layer itself.
+void AnnotationModelTest::eraserClearsOnlyItsRasterTarget()
+{
+    AnnotationDocument document;
+    // An opaque screenshot without an alpha channel, so a cleared pixel cannot hide as black.
+    QImage screenshot(60, 40, QImage::Format_RGB32);
+    screenshot.fill(Qt::white);
+    document.setBaseImage(screenshot);
+    auto *tool = document.tool();
+    tool->setType(AnnotationTool::EraserTool);
+    QVERIFY(tool->isRasterTool());
+    QCOMPARE(tool->options(), AnnotationTool::Options(AnnotationTool::StrokeOption));
+    tool->setStrokeWidth(6);
+    // Strokes are smoothed towards the midpoint of their last segment, as Pencil is, so the
+    // gestures are sampled every pixel, as a pointer is: the stroke then ends half a pixel short.
+    const auto stroke = [&document](QPointF from, QPointF to) {
+        document.beginItem(from);
+        const int steps = qCeil(QLineF(from, to).length());
+        for (int step = 1; step <= steps; ++step) {
+            document.continueItem(from + (to - from) * step / steps);
+        }
+    };
+    const auto erase = [&document, &stroke](QPointF from, QPointF to) {
+        stroke(from, to);
+        document.finishItem();
+    };
+
+    // Nothing to erase: refused with its reason, and nothing at all happens.
+    QSignalSpy rejected(&document, &AnnotationDocument::paintRejected);
+    const auto pristine = document.renderToImage();
+    erase({5, 20}, {55, 20});
+    QCOMPARE(rejected.count(), 1);
+    QCOMPARE(rejected.at(0).at(0).toULongLong(), LayerId{});
+    QCOMPARE(rejected.at(0).at(1).value<AnnotationDocument::PaintRejection>(), AnnotationDocument::NoRasterLayer);
+    QCOMPARE(document.renderToImage(), pristine);
+    QCOMPARE(document.undoStackDepth(), 0);
+
+    // Paint, then a smart object above it: implicitly the eraser still finds the paint layer.
+    tool->setType(AnnotationTool::FreehandTool);
+    tool->setStrokeColor(Qt::red);
+    tool->setStrokeWidth(10);
+    tool->setShadow(false);
+    erase({5, 20}, {55, 20});
+    const auto paint = document.layerModel()->index(0).data(LayerModel::LayerIdRole).toULongLong();
+    QCOMPARE(document.layerModel()->index(0).data(LayerModel::KindRole).toInt(), int(LayerKind::Raster));
+    document.deselectItem();
+    const auto cover = drawRectangle(document, {40, 10, 15, 20}, Qt::blue);
+    document.deselectItem();
+    document.setLayerHidden(cover, true);
+    QCOMPARE(document.renderToImage().pixelColor(48, 20), QColor(Qt::red));
+    document.setLayerHidden(cover, false);
+    const auto layers = document.layerCount();
+    const auto depth = document.undoStackDepth();
+    const auto before = document.renderToImage();
+    QCOMPARE(before.pixelColor(20, 20), QColor(Qt::red));
+
+    tool->setType(AnnotationTool::EraserTool);
+    tool->setStrokeWidth(6);
+    stroke({20, 20}, {50, 20});
+    // The preview shows the hole in the paint only: the screenshot below shows through it and
+    // the rectangle above is untouched. The stroke itself never becomes a layer.
+    QCOMPARE(document.layerCount(), layers);
+    const auto preview = document.annotationsImage();
+    QCOMPARE(preview.pixelColor(25, 20), QColor(Qt::white));
+    QCOMPARE(preview.pixelColor(10, 20), QColor(Qt::red));
+    QCOMPARE(preview.pixelColor(45, 20), QColor(Qt::blue));
+    document.finishItem();
+    QCOMPARE(rejected.count(), 1);
+    QCOMPARE(document.layerCount(), layers);
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    const auto erased = document.renderToImage();
+    QCOMPARE(erased.pixelColor(25, 20), QColor(Qt::white));
+    QCOMPARE(erased.pixelColor(10, 20), QColor(Qt::red));
+    QCOMPARE(erased.pixelColor(45, 20), QColor(Qt::blue));
+    QVERIFY(document.itemsAt({45, 20, 1, 1}).contains(cover));
+    document.undo();
+    QCOMPARE(document.renderToImage(), before);
+    document.redo();
+    QCOMPARE(document.renderToImage(), erased);
+    // The stroke really crossed under the rectangle: the paint there is gone too.
+    document.setLayerHidden(cover, true);
+    QCOMPARE(document.renderToImage().pixelColor(48, 20), QColor(Qt::white));
+    document.setLayerHidden(cover, false);
+    QCOMPARE(document.renderToImage(), erased);
+
+    // An explicitly selected smart object asks to be rasterized; nothing is erased.
+    QSignalSpy rasterize(&document, &AnnotationDocument::rasterizeRequired);
+    document.selectLayer(cover);
+    erase({42, 15}, {52, 15});
+    QCOMPARE(rasterize.count(), 1);
+    QCOMPARE(rasterize.at(0).at(0).toULongLong(), cover);
+    QCOMPARE(document.renderToImage(), erased);
+
+    // The locked screenshot refuses explicitly; unlocked, it loses opaque pixels for real.
+    const auto base = document.layerModel()->index(document.layerCount() - 1).data(LayerModel::LayerIdRole).toULongLong();
+    document.selectLayer(base);
+    erase({5, 35}, {55, 35});
+    QCOMPARE(rejected.count(), 2);
+    QCOMPARE(rejected.at(1).at(1).value<AnnotationDocument::PaintRejection>(), AnnotationDocument::LayerContentLocked);
+    document.setLayerLocked(base, false);
+    document.setContentLocked(base, false);
+    document.selectLayer(base);
+    erase({5, 35}, {55, 35});
+    QCOMPARE(document.renderToImage().pixelColor(25, 35).alpha(), 0);
+    QCOMPARE(document.renderToImage().pixelColor(25, 5), QColor(Qt::white));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(25, 35), QColor(Qt::white));
+
+    // A transformed target is erased where the stroke is drawn, not where its pixels started.
+    document.selectLayer(paint);
+    document.setPropertyLocked(paint, false);
+    QVERIFY(document.beginSelectionTransform());
+    QMatrix4x4 down;
+    down.translate(0, 10);
+    document.applySelectionTransform(down);
+    QVERIFY(document.commitSelectionTransform());
+    QCOMPARE(document.renderToImage().pixelColor(10, 30), QColor(Qt::red));
+    document.selectLayer(paint);
+    erase({5, 30}, {10, 30});
+    QCOMPARE(document.renderToImage().pixelColor(7, 30), QColor(Qt::white));
+    QCOMPARE(document.renderToImage().pixelColor(15, 30), QColor(Qt::red));
+
+    // A paletted screenshot cannot be painted into as it is; it is erased all the same.
+    AnnotationDocument paletted;
+    paletted.setBaseImage(palettedWhite({20, 20}));
+    const auto palettedBase = paletted.layerModel()->index(0).data(LayerModel::LayerIdRole).toULongLong();
+    paletted.setLayerLocked(palettedBase, false);
+    paletted.setContentLocked(palettedBase, false);
+    paletted.selectLayer(palettedBase);
+    paletted.tool()->setType(AnnotationTool::EraserTool);
+    paletted.tool()->setStrokeWidth(6);
+    paletted.beginItem({2, 10});
+    paletted.continueItem({18, 10});
+    paletted.finishItem();
+    QCOMPARE(paletted.undoStackDepth(), 3);
+    QCOMPARE(paletted.renderToImage().pixelColor(6, 10).alpha(), 0);
+    QCOMPARE(paletted.renderToImage().pixelColor(6, 2), QColor(Qt::white));
+}
+
+// D35: vertical text stacks upright glyphs in one column per line; orientation is per object
+// and the tool only seeds new text.
+void AnnotationModelTest::verticalTextUsesUprightColumns()
+{
+    QFont font;
+    font.setPixelSize(20);
+    const QString text = QStringLiteral("ABC\nD");
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({200, 200}, Qt::white));
+    auto *tool = document.tool();
+    tool->setType(AnnotationTool::TextTool);
+    tool->setFont(font);
+    tool->setFontColor(Qt::black);
+    tool->setShadow(false);
+    tool->setTextOrientation(AnnotationTool::VerticalText);
+    // A second document's tool keeps its own value, whatever the shared setting says now.
+    AnnotationDocument other;
+    other.tool()->setTextOrientation(AnnotationTool::HorizontalText);
+    QCOMPARE(tool->textOrientation(), AnnotationTool::VerticalText);
+
+    document.beginItem({20, 20});
+    auto *selected = document.selectedItemWrapper();
+    selected->setText(text);
+    document.finishItem();
+    const auto id = document.selectedLayerId();
+    QCOMPARE(selected->textOrientation(), AnnotationTool::VerticalText);
+    const auto vertical = selected->textLayoutRect();
+    QVERIFY(vertical.height() > vertical.width());
+    const auto rendered = document.renderToImage();
+    // Ink in the third row of the first column: C is under A and B. Horizontal text has no
+    // third row at all.
+    const auto inkIn = [&rendered](const QRectF &rect) {
+        for (int y = rect.top(); y < rect.bottom(); ++y) {
+            for (int x = rect.left(); x < rect.right(); ++x) {
+                if (qGray(rendered.pixel(x, y)) < 128) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    // The editor overlay asks the document for the same cells: the caret before C is C's cell.
+    const auto cellC = selected->textCursorRectangle(2).translated(vertical.topLeft());
+    QVERIFY(cellC.top() >= vertical.top() + 2 * cellC.height() - 0.5);
+    QVERIFY(inkIn(cellC));
+
+    // Changing the tool afterwards leaves the object alone; changing the object is one undo step.
+    tool->setTextOrientation(AnnotationTool::HorizontalText);
+    document.deselectItem();
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.selectLayer(id);
+    QCOMPARE(selected->textOrientation(), AnnotationTool::VerticalText);
+    const auto depth = document.undoStackDepth();
+    selected->setTextOrientation(AnnotationTool::HorizontalText);
+    QVERIFY(selected->commitChanges());
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    QVERIFY(selected->textLayoutRect().height() < vertical.height());
+    QVERIFY(document.renderToImage() != rendered);
+    document.undo();
+    QCOMPARE(document.renderToImage(), rendered);
+
+    // A property lock makes the orientation read-only, like any other style.
+    document.setPropertyLocked(id, true);
+    document.selectLayer(id);
+    selected->setTextOrientation(AnnotationTool::HorizontalText);
+    QCOMPARE(selected->textOrientation(), AnnotationTool::VerticalText);
+}
+
+// D34: both answers to "Fit canvas to image?" are part of the placement, recorded with it on
+// Enter and taken back with it on Esc; the export never shows a placement in progress.
+void AnnotationModelTest::fittingAndScalingArePlacementPreviews()
+{
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({40, 30}, Qt::white));
+    const auto depth = document.undoStackDepth();
+    const auto committed = document.renderToImage();
+
+    // No: scaled down uniformly by a non-binary factor and moved inside; nothing grows on Enter.
+    const auto wide = document.insertImage(filledImage({60, 20}, Qt::blue), QPointF(10, 5));
+    QVERIFY(wide);
+    QVERIFY(!document.scaleLayerToCanvas(wide + 1));
+    QVERIFY(!document.fitCanvasToLayer(wide + 1));
+    QVERIFY(document.scaleLayerToCanvas(wide));
+    QCOMPARE(document.selectionGeometryBounds(), QRectF(0, 5, 40, 20.0 * 40 / 60));
+    QVERIFY(document.commitSelectionTransform());
+    QCOMPARE(document.canvasRect(), QRectF(0, 0, 40, 30));
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    QCOMPARE(document.renderToImage().pixelColor(2, 10), QColor(Qt::blue));
+    QCOMPARE(document.renderToImage().pixelColor(2, 2), QColor(Qt::white));
+    document.undo();
+    QCOMPARE(document.renderToImage(), committed);
+
+    // Yes: the canvas shown grows at once; the export stays the committed document until Enter.
+    const auto marker = drawRectangle(document, {2, 2, 6, 6}, Qt::green);
+    document.deselectItem();
+    const auto marked = document.renderToImage();
+    const auto markedDepth = document.undoStackDepth();
+    QSignalSpy canvasChanges(&document, &AnnotationDocument::canvasRectChanged);
+    const auto tall = document.insertImage(filledImage({20, 50}, Qt::red), QPointF(30, -5));
+    QVERIFY(document.fitCanvasToLayer(tall));
+    QCOMPARE(document.canvasRect(), QRectF(0, -5, 50, 50));
+    QCOMPARE(canvasChanges.count(), 1);
+    QCOMPARE(document.renderToImage(), marked);
+    // Esc takes the growth back with the image.
+    document.cancelSelectionTransform();
+    QCOMPARE(document.canvasRect(), QRectF(0, 0, 40, 30));
+    QCOMPARE(document.undoStackDepth(), markedDepth);
+    QCOMPARE(document.renderToImage(), marked);
+    // The first edit after the cancelled growth still repaints what it changes: the canvas
+    // change of the cancel must not be mistaken for that edit's announcement.
+    QCOMPARE(document.annotationsImage().pixelColor(4, 4), QColor(Qt::green));
+    document.setLayerHidden(marker, true);
+    QCOMPARE(document.annotationsImage().pixelColor(4, 4), QColor(Qt::white));
+    document.undo();
+    document.undo();
+    QCOMPARE(document.renderToImage(), committed);
+
+    // Enter records image and growth as one step, and one undo takes both back.
+    const auto placed = document.insertImage(filledImage({20, 50}, Qt::red), QPointF(30, -5));
+    QVERIFY(document.fitCanvasToLayer(placed));
+    QVERIFY(document.commitSelectionTransform());
+    QCOMPARE(document.canvasRect(), QRectF(0, -5, 50, 50));
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    const auto grown = document.renderToImage();
+    QCOMPARE(grown.size(), QSize(50, 50));
+    QCOMPARE(grown.pixelColor(45, 0), QColor(Qt::red));
+    // The screenshot did not move: it still starts 5 px below the grown top edge.
+    QCOMPARE(grown.pixelColor(5, 5), QColor(Qt::white));
+    QCOMPARE(grown.pixelColor(5, 2).alpha(), 0);
+    document.undo();
+    QCOMPARE(document.canvasRect(), QRectF(0, 0, 40, 30));
+    QCOMPARE(document.renderToImage(), committed);
+    QVERIFY(!document.fitCanvasToLayer(placed));
 }
 
 #include "annotationmodeltest.moc"

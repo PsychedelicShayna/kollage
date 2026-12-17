@@ -53,6 +53,7 @@ public:
     bool isPressed = false;
     bool acceptKeyReleaseEvents = false;
     QPainterPath hoveredMousePath;
+    LayerId hoveredLayerId = 0;
     bool repaintBaseImage = true;
     bool repaintAnnotations = true;
     QList<LayerId> overlapCycleStack;
@@ -81,7 +82,7 @@ public:
     bool handleGestureButton(Qt::MouseButtons buttons) const;
     void clearHover();
     void setAnyPressed();
-    void setHoveredMousePath(const QPainterPath &path);
+    void setHoveredMousePath(const QPainterPath &path, LayerId id = 0);
     void setCursorForToolType();
     void resetOverlapCycle();
     void setOverlapCycleFeedback(int current, int total);
@@ -340,6 +341,9 @@ void AnnotationViewport::finishPointerGesture()
         doc->finishItem();
     } else if (gesture == Gesture::Move || gesture == Gesture::TransientMove) {
         doc->d->commitMove();
+    } else if (gesture == Gesture::Transform) {
+        // D34: a released drag grows the canvas shown; the session itself stays open.
+        doc->d->growCanvasToPreview();
     }
 }
 
@@ -381,12 +385,19 @@ QPainterPath AnnotationViewport::hoveredMousePath() const
     return d->hoveredMousePath;
 }
 
-void AnnotationViewportPrivate::setHoveredMousePath(const QPainterPath &path)
+qulonglong AnnotationViewport::hoveredLayerId() const
 {
-    if (path == hoveredMousePath) {
+    return d->hoveredLayerId;
+}
+
+void AnnotationViewportPrivate::setHoveredMousePath(const QPainterPath &path, LayerId id)
+{
+    // Distinct layers can share an outline exactly, so the identity changes on its own too.
+    if (path == hoveredMousePath && id == hoveredLayerId) {
         return;
     }
     hoveredMousePath = path;
+    hoveredLayerId = id;
     Q_EMIT q->hoveredMousePathChanged();
 }
 
@@ -459,8 +470,8 @@ void AnnotationViewport::hoverMoveEvent(QHoverEvent *event)
     if (d->document->tool()->type() == AnnotationTool::SelectTool && !d->isPressed) {
         const auto rect = documentInputTransform().mapRect(forgivingHitRect(position));
         const auto doc = d->document->d.get();
-        if (const auto item = doc->renderedLayer(doc->itemAt(rect))) {
-            d->setHoveredMousePath(Traits::interactivePath(item->traits()));
+        if (const auto layer = doc->itemAt(rect); const auto item = doc->renderedLayer(layer)) {
+            d->setHoveredMousePath(Traits::interactivePath(item->traits()), layer->id);
             return;
         }
     }
@@ -665,8 +676,7 @@ void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
             if (d->pressHit) {
                 doc->toggleLayerSelection(d->pressHit);
             }
-        } else if (!doc->transformActive()
-                   || (d->pressHit ? !doc->d->selectedIds.contains(d->pressHit) : !d->pressInsideSelection)) {
+        } else if (!doc->transformActive() || (d->pressHit ? !doc->d->selectedIds.contains(d->pressHit) : !d->pressInsideSelection)) {
             if (d->pressHit) {
                 doc->selectLayer(d->pressHit);
             } else {
