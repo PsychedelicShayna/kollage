@@ -3,6 +3,8 @@
 #include "annotationdocument.h"
 #include "annotationviewport.h"
 
+#include <QQmlComponent>
+#include <QQmlEngine>
 #include <QQuickWindow>
 #include <QSignalSpy>
 #include <QTest>
@@ -23,6 +25,7 @@ LayerId rectangle(AnnotationDocument &document, const QRectF &bounds, const QCol
 {
     document.tool()->setType(AnnotationTool::RectangleTool);
     document.tool()->setFillColor(color);
+    document.tool()->setStrokeColor(color);
     document.tool()->setStrokeWidth(0);
     document.tool()->setShadow(false);
     document.beginItem(bounds.topLeft());
@@ -95,6 +98,7 @@ private Q_SLOTS:
     void selectedBoundsDragTakesPriorityButClickPicksTopmost();
     void rubberBandAndShiftClick();
     void groupTransformSurvivesSuccessiveDragsAndCancels();
+    void transformHandlesTrackThePointer();
     void shiftRightMovesOnlyHitWithoutSelecting();
     void mismatchedReleaseDoesNotFinishCreation();
     void rejectedPressDoesNotClearSelectionAndCanRetry();
@@ -215,6 +219,63 @@ void AnnotationViewportTest::groupTransformSurvivesSuccessiveDragsAndCancels()
     QCOMPARE(document.undoStackDepth(), depth + 1);
     document.undo();
     QCOMPARE(document.renderToImage(), before);
+}
+
+void AnnotationViewportTest::transformHandlesTrackThePointer()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    const auto id = rectangle(document, {40, 40, 60, 40}, Qt::red);
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.selectLayer(id);
+    CanvasView view(document);
+    view.viewport.setTransformOrigin(QQuickItem::TopLeft);
+    view.viewport.setScale(1.5);
+    view.viewport.setViewportRect({10, 10, 160, 120});
+    QQmlEngine engine;
+    engine.addImportPath(QCoreApplication::applicationDirPath());
+    QQmlComponent component(&engine);
+    component.loadFromModule(QStringLiteral("org.kollage"), QStringLiteral("AnnotationSelectionTool"));
+    QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+    std::unique_ptr<QObject> instance(component.createWithInitialProperties({{QStringLiteral("viewport"), QVariant::fromValue(&view.viewport)}}));
+    QVERIFY2(instance, qPrintable(component.errorString()));
+    auto *selection = qobject_cast<QQuickItem *>(instance.get());
+    QVERIFY(selection);
+    selection->setParentItem(&view.viewport);
+    selection->setPosition(-view.viewport.viewportRect().topLeft());
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+
+    const auto before = document.renderToImage();
+    const auto depth = document.undoStackDepth();
+    const auto bounds = document.selectionGeometryBounds();
+    const auto corner = selection->mapToScene(document.selectionBounds().topRight()).toPoint() + QPoint(1, -1);
+    for (const auto key : {Qt::Key_Escape, Qt::Key_Return}) {
+        QVERIFY(document.beginSelectionTransform());
+        QTRY_VERIFY(selection->property("showTransform").toBool());
+        QTest::mousePress(&view.window, Qt::LeftButton, {}, corner);
+        QVERIFY(selection->property("dragging").toBool());
+        for (int i = 1; i <= 4; ++i) {
+            QTest::mouseMove(&view.window, corner + QPoint(6, -3) * i);
+        }
+        QTest::mouseRelease(&view.window, Qt::LeftButton, {}, corner + QPoint(24, -12));
+        QVERIFY(document.transformActive());
+        const auto preview = document.selectionGeometryBounds();
+        QVERIFY(QLineF(preview.topRight(), bounds.topRight() + QPointF(16, -8)).length() < 1);
+        QVERIFY(QLineF(preview.bottomLeft(), bounds.bottomLeft()).length() < 1);
+        QCOMPARE(document.annotationsImage().pixelColor(110, 36), QColor(Qt::red));
+        QCOMPARE(document.renderToImage(), before);
+        QCOMPARE(document.undoStackDepth(), depth);
+        QTest::keyClick(&view.window, key);
+        QVERIFY(!document.transformActive());
+        if (key == Qt::Key_Return) {
+            QCOMPARE(document.renderToImage().pixelColor(110, 36), QColor(Qt::red));
+            QCOMPARE(document.undoStackDepth(), depth + 1);
+            document.undo();
+        }
+        QCOMPARE(document.undoStackDepth(), depth);
+        QCOMPARE(document.renderToImage(), before);
+        QCOMPARE(document.selectionGeometryBounds(), bounds);
+    }
 }
 
 void AnnotationViewportTest::shiftRightMovesOnlyHitWithoutSelecting()

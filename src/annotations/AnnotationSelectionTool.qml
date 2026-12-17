@@ -122,7 +122,9 @@ AnimatedLoader {
                         return
                     }
                     // Local coordinates move with the handle. Measure both positions in the document.
-                    const previous = lastDocumentPos
+                    // A point read from a property is a live reference to it, so copy the numbers
+                    // before the property is updated or the previous position becomes the current one.
+                    const previous = Qt.point(lastDocumentPos.x, lastDocumentPos.y)
                     const current = documentPoint(mouse)
                     if (current.x === previous.x && current.y === previous.y) {
                         return
