@@ -8,10 +8,15 @@
 #include "utils.h"
 
 #include <QCursor>
+#include <QGuiApplication>
 #include <QPainter>
+#include <QPointer>
 #include <QQuickWindow>
 #include <QSGImageNode>
 #include <QScreen>
+#include <QStyleHints>
+
+#include <utility>
 
 static QList<AnnotationViewport *> s_viewportInstances{};
 static bool s_synchronizingAnyPressed = false;
@@ -20,17 +25,32 @@ static bool s_isAnyPressed = false;
 class AnnotationViewportPrivate
 {
 public:
+    enum class Gesture {
+        None,
+        Select,
+        Move,
+        Transform,
+        Band,
+        Create,
+        TextEdit,
+        TransientMove,
+    };
+
     AnnotationViewport *const q = nullptr;
     QPointer<AnnotationDocument> document;
+    QMetaObject::Connection toolConnection;
+    Gesture gesture = Gesture::None;
+    QPointF scenePressPosition;
+    LayerId pressHit = 0;
+    bool pressInsideSelection = false;
+    bool shiftClick = false;
     QRectF viewportRect;
     QPointF localHoverPosition;
     QPointF localPressPosition;
-    QPointF lastDocumentPressPos;
+    QPointF lastPointerPos;
     QPointF lastDocumentMovePos;
     bool isHovered = false;
     bool isPressed = false;
-    bool allowDraggingSelection = false;
-    bool transientSelecting = false;
     bool acceptKeyReleaseEvents = false;
     QPainterPath hoveredMousePath;
     bool repaintBaseImage = true;
@@ -57,7 +77,9 @@ public:
     void setHovered(bool hovered);
     void setPressPosition(const QPointF &point);
     void setPressed(bool pressed);
-    void cancelPointerGesture();
+    void clearPointerGesture();
+    bool handleGestureButton(Qt::MouseButtons buttons) const;
+    void clearHover();
     void setAnyPressed();
     void setHoveredMousePath(const QPainterPath &path);
     void setCursorForToolType();
@@ -68,6 +90,11 @@ public:
 QPointF AnnotationViewportPrivate::inputOffset() const
 {
     return viewportRect.topLeft();
+}
+
+static QRectF forgivingHitRect(const QPointF &position)
+{
+    return {position - QPointF(4, 4), QSizeF(8, 8)};
 }
 
 class AnnotationViewportNode : public QSGNode
@@ -108,7 +135,11 @@ AnnotationViewport::AnnotationViewport(QQuickItem *parent)
 
 AnnotationViewport::~AnnotationViewport() noexcept
 {
-    d->setPressed(false);
+    QObject::disconnect(d->toolConnection);
+    if (d->document) {
+        disconnect(d->document, nullptr, this, nullptr);
+    }
+    finishPointerGesture();
     s_viewportInstances.removeOne(this);
 }
 
@@ -140,10 +171,16 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
         return;
     }
 
-    d->cancelPointerGesture();
-    if (d->document) {
-        disconnect(d->document, nullptr, this, nullptr);
+    const auto previous = d->document;
+    QObject::disconnect(d->toolConnection);
+    if (previous) {
+        disconnect(previous, nullptr, this, nullptr);
     }
+    finishPointerGesture();
+    if (previous && previous->transformActive()) {
+        previous->commitSelectionTransform();
+    }
+    d->clearHover();
 
     d->document = doc;
     d->resetOverlapCycle();
@@ -177,10 +214,28 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
     };
     if (doc) {
         connect(doc, &AnnotationDocument::repaintNeeded, this, repaint);
-        connect(doc->tool(), &AnnotationTool::typeChanged, this, [this] {
+        connect(doc, &QObject::destroyed, this, [this] {
+            // The document's private state is already gone. Only reset viewport state.
+            d->document.clear();
+            QObject::disconnect(d->toolConnection);
+            d->clearPointerGesture();
+            d->clearHover();
+            d->resetOverlapCycle();
             d->setCursorForToolType();
-            if (d->document->tool()->isNoTool()) {
-                d->cancelPointerGesture();
+            Q_EMIT documentChanged();
+            update();
+        });
+        d->toolConnection = connect(doc->tool(), &AnnotationTool::typeChanged, this, [this] {
+            // The document settles its own creation before this connection runs.
+            if (d->gesture == AnnotationViewportPrivate::Gesture::Create) {
+                d->clearPointerGesture();
+            } else {
+                finishPointerGesture();
+            }
+            d->setCursorForToolType();
+            d->setHoveredMousePath({});
+            if (d->shouldIgnoreInput()) {
+                d->clearHover();
             }
         });
     }
@@ -218,8 +273,6 @@ void AnnotationViewportPrivate::setHovered(bool hovered)
     Q_EMIT q->hoveredChanged();
 }
 
-void setHovered(bool hovered);
-
 QPointF AnnotationViewport::pressPosition() const
 {
     return d->localPressPosition;
@@ -250,15 +303,43 @@ void AnnotationViewportPrivate::setPressed(bool pressed)
     setAnyPressed();
 }
 
-void AnnotationViewportPrivate::cancelPointerGesture()
+void AnnotationViewportPrivate::clearPointerGesture()
 {
-    setPressed(false);
-    transientSelecting = false;
-    allowDraggingSelection = false;
+    gesture = Gesture::None;
+    pressHit = 0;
+    acceptKeyReleaseEvents = false;
     if (rubberBandActive) {
         rubberBand = {};
         rubberBandActive = false;
         Q_EMIT q->rubberBandChanged();
+    }
+    setPressed(false);
+}
+
+bool AnnotationViewportPrivate::handleGestureButton(Qt::MouseButtons buttons) const
+{
+    return gesture != Gesture::None && buttons.testFlag(gesture == Gesture::TransientMove ? Qt::RightButton : Qt::LeftButton);
+}
+
+void AnnotationViewportPrivate::clearHover()
+{
+    setHovered(false);
+    setHoveredMousePath({});
+}
+
+void AnnotationViewport::finishPointerGesture()
+{
+    using Gesture = AnnotationViewportPrivate::Gesture;
+    const auto gesture = d->gesture;
+    const auto doc = d->document;
+    d->clearPointerGesture();
+    if (!doc) {
+        return;
+    }
+    if (gesture == Gesture::Create && doc->d->creationInProgress) {
+        doc->finishItem();
+    } else if (gesture == Gesture::Move || gesture == Gesture::TransientMove) {
+        doc->d->commitMove();
     }
 }
 
@@ -348,15 +429,21 @@ void AnnotationViewportPrivate::resetOverlapCycle()
     setOverlapCycleFeedback(0, 0);
 }
 
+QMatrix4x4 AnnotationViewport::documentInputTransform() const
+{
+    auto transform = d->document->d->inputTransform;
+    const auto [dx, dy] = d->inputOffset();
+    transform.translate(dx, dy);
+    return transform;
+}
+
 void AnnotationViewport::hoverEnterEvent(QHoverEvent *event)
 {
     if (d->shouldIgnoreInput()) {
         QQuickItem::hoverEnterEvent(event);
         return;
     }
-    auto position = Utils::dprRound(event->position(), window()->devicePixelRatio());
-    d->setHoverPosition(position);
-    d->setHovered(true);
+    hoverMoveEvent(event);
 }
 
 void AnnotationViewport::hoverMoveEvent(QHoverEvent *event)
@@ -365,214 +452,247 @@ void AnnotationViewport::hoverMoveEvent(QHoverEvent *event)
         QQuickItem::hoverMoveEvent(event);
         return;
     }
-    auto position = Utils::dprRound(event->position(), window()->devicePixelRatio());
+    const auto position = Utils::dprRound(event->position(), window()->devicePixelRatio());
     d->setHoverPosition(position);
+    d->setHovered(true);
 
-    if (d->document->tool()->type() == AnnotationTool::SelectTool) {
-        auto margin = 4;
-        QRectF forgivingRect{position, QSizeF{0, 0}};
-        forgivingRect.adjust(-margin, -margin, margin, margin);
-        auto transform = d->document->d->inputTransform;
-        auto [dx, dy] = d->inputOffset();
-        transform.translate(dx, dy);
-        if (auto item = d->document->d->itemAt(transform.mapRect(forgivingRect))) {
-            auto &interactive = std::get<Traits::Interactive::Opt>(item->traits());
-            d->setHoveredMousePath(interactive->path);
-        } else {
-            d->setHoveredMousePath({});
+    if (d->document->tool()->type() == AnnotationTool::SelectTool && !d->isPressed) {
+        const auto rect = documentInputTransform().mapRect(forgivingHitRect(position));
+        const auto doc = d->document->d.get();
+        if (const auto item = doc->renderedLayer(doc->itemAt(rect))) {
+            d->setHoveredMousePath(Traits::interactivePath(item->traits()));
+            return;
         }
-    } else {
-        d->setHoveredMousePath({});
     }
+    d->setHoveredMousePath({});
 }
 
 void AnnotationViewport::hoverLeaveEvent(QHoverEvent *event)
 {
-    if (d->shouldIgnoreInput()) {
-        QQuickItem::hoverLeaveEvent(event);
-        return;
-    }
-    d->setHovered(false);
+    d->clearHover();
+    QQuickItem::hoverLeaveEvent(event);
 }
 
 void AnnotationViewport::mousePressEvent(QMouseEvent *event)
 {
-    if (d->shouldIgnoreInput() || event->buttons() & ~acceptedMouseButtons() || event->buttons() == Qt::NoButton) {
+    using Gesture = AnnotationViewportPrivate::Gesture;
+    const bool transient = event->button() == Qt::RightButton && event->modifiers().testFlag(Qt::ShiftModifier);
+    if (!window() || !isEnabled() || !d->document || d->gesture != Gesture::None || event->buttons() != event->button()
+        || (!transient && (event->button() != Qt::LeftButton || d->shouldIgnoreInput()))) {
         QQuickItem::mousePressEvent(event);
         return;
     }
 
-    auto toolType = d->document->tool()->type();
-    auto wrapper = d->document->selectedItemWrapper();
-    auto pressPos = Utils::dprRound(event->position(), window()->devicePixelRatio());
-    auto transform = d->document->d->inputTransform;
-    auto [dx, dy] = d->inputOffset();
-    transform.translate(dx, dy);
-    d->lastDocumentPressPos = transform.map(pressPos);
-    d->lastDocumentMovePos = d->lastDocumentPressPos;
-
-    const bool transientPress = event->button() == Qt::RightButton && event->modifiers().testFlag(Qt::ShiftModifier);
-    if (event->button() == Qt::RightButton && !transientPress) {
-        QQuickItem::mousePressEvent(event);
-        return;
-    }
-    bool hitSelection = false;
-    if (transientPress || toolType == AnnotationTool::SelectTool) {
-        if (transientPress) {
-            if (d->document->d->history.pendingItem()) {
-                d->document->d->popCurrentItem();
-            } else {
-                wrapper->commitChanges();
-            }
-            d->document->deselectItem();
-            d->transientSelecting = true;
-            if (d->rubberBandActive) {
-                d->rubberBand = {};
-                d->rubberBandActive = false;
-                Q_EMIT rubberBandChanged();
-            }
+    const auto doc = d->document;
+    const auto toolType = doc->tool()->type();
+    const auto position = Utils::dprRound(event->position(), window()->devicePixelRatio());
+    const auto transform = documentInputTransform();
+    const auto documentPosition = transform.map(position);
+    if (transient || toolType == AnnotationTool::SelectTool) {
+        d->pressHit = doc->itemsAt(transform.mapRect(forgivingHitRect(position))).value(0);
+        if (transient && !d->pressHit) {
+            QQuickItem::mousePressEvent(event);
+            return;
         }
-        auto margin = 4;
-        QRectF forgivingRect{pressPos, QSizeF{0, 0}};
-        forgivingRect.adjust(-margin, -margin, margin, margin);
-        const auto hits = d->document->itemsAt(transform.mapRect(forgivingRect));
-        const auto hit = hits.value(0);
-        hitSelection = hit != 0;
-        if (!transientPress && event->modifiers().testFlag(Qt::ShiftModifier)) {
-            d->document->toggleItemSelection(transform.mapRect(forgivingRect));
-        } else if (hit && d->document->d->selectedIds.contains(hit)) {
-            auto selection = d->document->d->selectionState();
-            selection.primary = hit;
-            d->document->d->setSelection(selection);
-        } else if (hit) {
-            d->document->selectLayer(hit);
-        } else if (!transientPress) {
-            d->rubberBand = QRectF(pressPos, pressPos);
-            d->rubberBandActive = true;
-            Q_EMIT rubberBandChanged();
+        d->gesture = transient ? Gesture::TransientMove : Gesture::Select;
+        d->pressInsideSelection = !transient && doc->selectionBounds().contains(documentPosition);
+        d->shiftClick = !transient && event->modifiers().testFlag(Qt::ShiftModifier);
+    } else if (doc->tool()->isCreationTool() && !doc->transformActive()) {
+        const auto hit = toolType == AnnotationTool::TextTool ? doc->d->itemAt(transform.mapRect(forgivingHitRect(position))) : nullptr;
+        if (hit && hit->kind == LayerKind::Text && !hit->contentLocked && !hit->layerLocked) {
+            // The text editor takes focus via pressedChanged. This press owns no creation.
+            d->gesture = Gesture::TextEdit;
+            doc->selectLayer(hit->id);
         } else {
-            d->document->deselectItem();
+            doc->selectedItemWrapper()->commitChanges();
+            if (!doc || doc != d->document || !isEnabled() || doc->tool()->type() != toolType) {
+                event->ignore();
+                return;
+            }
+            // The document can notify observers once it has accepted creation. A synchronous
+            // detach or disable at that point must be able to finish the owned gesture.
+            d->gesture = Gesture::Create;
+            doc->beginItem(documentPosition);
+            if (!doc || doc != d->document || d->gesture != Gesture::Create) {
+                event->ignore();
+                return;
+            }
+            if (!doc->d->creationInProgress) {
+                d->clearPointerGesture();
+                event->ignore();
+                return;
+            }
         }
     } else {
-        wrapper->commitChanges();
-        d->document->beginItem(d->lastDocumentPressPos);
+        QQuickItem::mousePressEvent(event);
+        return;
     }
 
-    d->allowDraggingSelection = (d->transientSelecting || d->document->transformActive()) && wrapper->hasSelection()
-        && (hitSelection || (d->transientSelecting && d->document->d->selectedIds.contains(d->document->selectedLayerId())));
-
+    d->scenePressPosition = event->scenePosition();
+    d->lastDocumentMovePos = documentPosition;
+    d->lastPointerPos = position;
     d->setHoveredMousePath({});
-    d->setPressPosition(pressPos);
-    d->setPressed(true);
-    event->accept();
+    d->setPressPosition(position);
+    if (d->gesture != Gesture::None) {
+        d->setPressed(true);
+        event->accept();
+    } else {
+        event->ignore();
+    }
+}
+
+void AnnotationViewport::advancePointerGesture(const QPointF &position, const QPointF &scenePosition, Qt::KeyboardModifiers modifiers)
+{
+    using Gesture = AnnotationViewportPrivate::Gesture;
+    const auto doc = d->document;
+    if (d->gesture == Gesture::Select) {
+        if ((scenePosition - d->scenePressPosition).manhattanLength() < QGuiApplication::styleHints()->startDragDistance()) {
+            return;
+        }
+        // Wait for a drag before using selection bounds: a click on an overlapping
+        // object still picks the topmost hit, while a drag moves the existing group.
+        const auto hit = d->pressHit;
+        const bool startsOnSelection = d->pressInsideSelection || doc->d->selectedIds.contains(hit);
+        if (!startsOnSelection && !hit) {
+            d->gesture = Gesture::Band;
+        } else {
+            if (!startsOnSelection) {
+                doc->selectLayer(hit);
+            } else if (!doc->transformActive() && !doc->hasMultipleSelection()) {
+                doc->selectLayer(doc->selectedLayerId());
+            }
+            if (!doc || doc != d->document) {
+                return;
+            }
+        }
+        if (d->gesture == Gesture::Select) {
+            d->gesture = doc->transformActive() ? Gesture::Transform : Gesture::Move;
+        }
+    }
+
+    switch (d->gesture) {
+    case Gesture::Band: {
+        const auto band = QRectF(d->localPressPosition, position).normalized();
+        if (!d->rubberBandActive || d->rubberBand != band) {
+            d->rubberBand = band;
+            d->rubberBandActive = true;
+            Q_EMIT rubberBandChanged();
+        }
+        break;
+    }
+    case Gesture::TransientMove:
+    case Gesture::Move:
+    case Gesture::Transform: {
+        const auto documentPosition = documentInputTransform().map(position);
+        const auto delta = documentPosition - d->lastDocumentMovePos;
+        if (delta.isNull()) {
+            break;
+        }
+        d->lastDocumentMovePos = documentPosition;
+        if (d->gesture == Gesture::Transform) {
+            if (doc->transformActive()) {
+                QMatrix4x4 matrix;
+                matrix.translate(delta.x(), delta.y());
+                doc->applySelectionTransform(matrix);
+            }
+        } else if (d->gesture == Gesture::TransientMove) {
+            const auto target = d->pressHit;
+            const bool wasTransforming = doc->transformActive();
+            if (wasTransforming) {
+                doc->commitSelectionTransform();
+            }
+            if (doc && doc == d->document && d->gesture == Gesture::TransientMove) {
+                if (wasTransforming) {
+                    d->lastDocumentMovePos = documentInputTransform().map(position);
+                }
+                doc->d->previewMove(delta, target);
+            }
+        } else {
+            doc->d->previewMove(delta);
+        }
+        break;
+    }
+    case Gesture::Create: {
+        if (!doc->d->creationInProgress || position == d->lastPointerPos) {
+            break;
+        }
+        d->lastPointerPos = position;
+        using ContinueOption = AnnotationDocument::ContinueOption;
+        AnnotationDocument::ContinueOptions options;
+        if (modifiers.testFlag(Qt::ShiftModifier)) {
+            options |= ContinueOption::Snap;
+        }
+        if (modifiers.testFlag(Qt::ControlModifier)) {
+            options |= ContinueOption::CenterResize;
+        }
+        doc->continueItem(documentInputTransform().map(position), options);
+        break;
+    }
+    case Gesture::None:
+    case Gesture::Select:
+    case Gesture::TextEdit:
+        break;
+    }
 }
 
 void AnnotationViewport::mouseMoveEvent(QMouseEvent *event)
 {
-    if (d->shouldIgnoreInput() || event->buttons() & ~acceptedMouseButtons() || event->buttons() == Qt::NoButton) {
+    if (!d->handleGestureButton(event->buttons())) {
         QQuickItem::mouseMoveEvent(event);
         return;
     }
 
-    auto tool = d->document->tool();
-    auto mousePos = Utils::dprRound(event->position(), window()->devicePixelRatio());
-    auto transform = d->document->d->inputTransform;
-    auto [dx, dy] = d->inputOffset();
-    transform.translate(dx, dy);
-    auto wrapper = d->document->selectedItemWrapper();
-    if (d->rubberBandActive) {
-        d->rubberBand = QRectF(d->localPressPosition, mousePos).normalized();
-        Q_EMIT rubberBandChanged();
-    } else if ((d->transientSelecting || d->document->transformActive()) && wrapper->hasSelection() && d->allowDraggingSelection) {
-        const auto documentMousePos = transform.map(mousePos);
-        const auto delta = documentMousePos - d->lastDocumentMovePos;
-        QMatrix4x4 matrix;
-        matrix.translate(delta.x(), delta.y());
-        d->document->applySelectionTransform(matrix);
-        d->lastDocumentMovePos = documentMousePos;
-    } else if (tool->isCreationTool()) {
-        using ContinueOptions = AnnotationDocument::ContinueOptions;
-        using ContinueOption = AnnotationDocument::ContinueOption;
-        ContinueOptions options;
-        if (event->modifiers() & Qt::ShiftModifier) {
-            options |= ContinueOption::Snap;
-        }
-        if (event->modifiers() & Qt::ControlModifier) {
-            options |= ContinueOption::CenterResize;
-        }
-        d->document->continueItem(transform.map(mousePos), options);
-    }
-
-    d->setHoveredMousePath({});
+    const auto position = Utils::dprRound(event->position(), window()->devicePixelRatio());
+    advancePointerGesture(position, event->scenePosition(), event->modifiers());
     event->accept();
 }
 
 void AnnotationViewport::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (d->shouldIgnoreInput() || event->button() & ~acceptedMouseButtons()) {
-        d->cancelPointerGesture();
+    using Gesture = AnnotationViewportPrivate::Gesture;
+    if (!d->handleGestureButton(event->button())) {
         QQuickItem::mouseReleaseEvent(event);
         return;
     }
 
-    if (event->button() == Qt::RightButton && d->transientSelecting) {
-        if (d->document->selectedItemWrapper()->hasSelection()) {
-            d->document->commitSelectionTransform();
+    const auto position = Utils::dprRound(event->position(), window()->devicePixelRatio());
+    advancePointerGesture(position, event->scenePosition(), event->modifiers());
+    if (d->gesture == Gesture::Band) {
+        d->document->selectItems(documentInputTransform().mapRect(d->rubberBand));
+    } else if (d->gesture == Gesture::Select) {
+        const auto doc = d->document;
+        if (d->shiftClick) {
+            if (d->pressHit) {
+                doc->toggleLayerSelection(d->pressHit);
+            }
+        } else if (!doc->transformActive()
+                   || (d->pressHit ? !doc->d->selectedIds.contains(d->pressHit) : !d->pressInsideSelection)) {
+            if (d->pressHit) {
+                doc->selectLayer(d->pressHit);
+            } else {
+                doc->deselectItem();
+            }
         }
-        d->transientSelecting = false;
-        d->allowDraggingSelection = false;
-        d->setPressed(false);
-        event->accept();
-        return;
     }
-
-    if (event->button() == Qt::LeftButton && d->rubberBandActive) {
-        auto transform = d->document->d->inputTransform;
-        auto [dx, dy] = d->inputOffset();
-        transform.translate(dx, dy);
-        const auto band = d->rubberBand;
-        d->rubberBand = {};
-        d->rubberBandActive = false;
-        Q_EMIT rubberBandChanged();
-        d->document->selectItems(transform.mapRect(band));
-        d->allowDraggingSelection = false;
-        d->setPressed(false);
-        event->accept();
-        return;
-    }
-
-    d->document->finishItem();
-
-    auto toolType = d->document->tool()->type();
-    auto wrapper = d->document->selectedItemWrapper();
-    auto selectedOptions = wrapper->options();
-    if (!selectedOptions.testFlag(AnnotationTool::TextOption) //
-        && !d->document->isCurrentItemValid()) {
-        d->document->d->popCurrentItem();
-    } else if (toolType == AnnotationTool::SelectTool && wrapper->hasSelection()) {
-        // Selection and transform remain active until clicking another layer or pressing Enter/Escape.
-    } else if (!selectedOptions.testFlag(AnnotationTool::TextOption)) {
-        d->document->deselectItem();
-    }
-
-    d->setPressed(false);
+    finishPointerGesture();
     event->accept();
+}
+
+void AnnotationViewport::mouseUngrabEvent()
+{
+    finishPointerGesture();
+    QQuickItem::mouseUngrabEvent();
 }
 
 void AnnotationViewport::wheelEvent(QWheelEvent *event)
 {
-    if (d->shouldIgnoreInput() || !event->modifiers().testFlag(Qt::AltModifier) || event->angleDelta().y() == 0) {
+    if (d->shouldIgnoreInput() || d->isPressed || !event->modifiers().testFlag(Qt::AltModifier) || event->angleDelta().y() == 0) {
         QQuickItem::wheelEvent(event);
         return;
     }
 
     const auto position = Utils::dprRound(event->position(), window()->devicePixelRatio());
-    auto transform = d->document->d->inputTransform;
-    auto [dx, dy] = d->inputOffset();
-    transform.translate(dx, dy);
-    QRectF forgivingRect{position, QSizeF{0, 0}};
-    forgivingRect.adjust(-4, -4, 4, 4);
-    const auto hits = d->document->itemsAt(transform.mapRect(forgivingRect));
+    const auto hits = d->document->itemsAt(documentInputTransform().mapRect(forgivingHitRect(position)));
     if (hits.size() < 2) {
         d->resetOverlapCycle();
         QQuickItem::wheelEvent(event);
@@ -615,6 +735,7 @@ void AnnotationViewport::keyPressEvent(QKeyEvent *event)
     if (wrapper->hasSelection()) {
         if (event->matches(QKeySequence::Cancel)) {
             if (d->document->transformActive()) {
+                finishPointerGesture();
                 d->document->cancelSelectionTransform();
             } else {
                 d->document->deselectItem();
@@ -624,6 +745,7 @@ void AnnotationViewport::keyPressEvent(QKeyEvent *event)
             }
             event->accept();
         } else if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) && d->document->transformActive()) {
+            finishPointerGesture();
             d->document->commitSelectionTransform();
             event->accept();
         } else if (event->matches(QKeySequence::Delete) //
@@ -756,8 +878,12 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
 
 void AnnotationViewport::itemChange(ItemChange change, const ItemChangeData &value)
 {
-    if (change == ItemEnabledHasChanged && !value.boolValue) {
-        d->cancelPointerGesture();
+    if ((change == ItemEnabledHasChanged && !value.boolValue) || (change == ItemSceneChange && !value.window)) {
+        finishPointerGesture();
+        d->clearHover();
+    }
+    if (change == ItemEnabledHasChanged || change == ItemSceneChange) {
+        d->setCursorForToolType();
     }
     if (change == ItemDevicePixelRatioHasChanged) {
         d->repaintBaseImage = true;
@@ -769,7 +895,7 @@ void AnnotationViewport::itemChange(ItemChange change, const ItemChangeData &val
 
 bool AnnotationViewportPrivate::shouldIgnoreInput() const
 {
-    return !q->isEnabled() || !document || document->tool()->isNoTool();
+    return !q->window() || !q->isEnabled() || !document || document->tool()->isNoTool();
 }
 
 void AnnotationViewportPrivate::setCursorForToolType()

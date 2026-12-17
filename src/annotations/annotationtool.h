@@ -44,6 +44,11 @@ class KOLLAGE_EXPORT AnnotationTool : public QObject
      */
     Q_PROPERTY(bool isCreationTool READ isCreationTool NOTIFY typeChanged)
     /*!
+     * \qmlproperty bool AnnotationTool::isRasterTool
+     * Whether the tool paints pixels into a raster layer instead of creating an object.
+     */
+    Q_PROPERTY(bool isRasterTool READ isRasterTool NOTIFY typeChanged)
+    /*!
      * \qmlproperty Options AnnotationTool::options
      */
     Q_PROPERTY(Options options READ options NOTIFY optionsChanged)
@@ -169,6 +174,9 @@ public:
 
     // Whether the current tool type is for creating annotation objects.
     bool isCreationTool() const;
+
+    // Whether the current tool paints into a raster layer (D26) rather than creating an object.
+    bool isRasterTool() const;
 
     Options options() const;
 

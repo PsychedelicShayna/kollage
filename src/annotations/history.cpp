@@ -110,7 +110,7 @@ HistoryItem::shared_ptr History::beginLayer(const HistoryItem::shared_ptr &item)
     return item;
 }
 
-History::ListsChangedResult History::finishPendingLayer()
+History::ListsChangedResult History::finishPendingLayer(const std::optional<CanvasState> &canvas, const std::optional<SelectionState> &selectionAfter)
 {
     if (!m_pendingItem || !m_pendingItem->isValid()) {
         return {};
@@ -119,11 +119,30 @@ History::ListsChangedResult History::finishPendingLayer()
     dropRedo();
     HistoryTransaction transaction;
     transaction.item = m_pendingItem;
+    transaction.selectionBefore = m_selection;
     transaction.deltas.append(InsertLayer{*m_pendingItem, m_layers.indexOf(m_pendingItem->id)});
+    if (canvas && *canvas != m_canvas) {
+        transaction.deltas.append(ResizeCanvas{m_canvas, *canvas});
+        m_canvas = *canvas;
+    }
+    if (selectionAfter) {
+        transaction.selectionAfter = selectionAfter;
+        m_selection = *selectionAfter;
+    }
     m_transactions.append(std::move(transaction));
     ++m_cursor;
     m_pendingItem.reset();
     return {true, redoChanged};
+}
+
+const HistoryTransaction *History::undoTransaction() const
+{
+    return m_cursor > 0 ? &m_transactions[m_cursor - 1] : nullptr;
+}
+
+const HistoryTransaction *History::redoTransaction() const
+{
+    return m_cursor < m_transactions.size() ? &m_transactions[m_cursor] : nullptr;
 }
 
 HistoryItem::shared_ptr History::pendingItem() const
@@ -221,27 +240,16 @@ History::ListsChangedResult History::commit(HistoryTransaction transaction)
     return {true, redoChanged};
 }
 
-History::ItemReplacedResult History::pop()
+HistoryItem::shared_ptr History::discardPending()
 {
-    if (m_pendingItem) {
-        auto item = m_layers.remove(m_pendingItem->id);
-        m_pendingItem.reset();
-        return {item, false};
-    }
-    if (m_cursor == 0) {
+    // Only a gesture that was never recorded can be discarded. Committed transactions are
+    // left to undo, so nothing the user can redo is ever silently dropped.
+    if (!m_pendingItem) {
         return {};
     }
-    const bool redoChanged = m_cursor < m_transactions.size();
-    auto transaction = m_transactions.takeAt(m_cursor - 1);
-    for (auto it = transaction.deltas.rbegin(); it != transaction.deltas.rend(); ++it) {
-        apply(*it, false);
-    }
-    --m_cursor;
-    dropRedo();
-    if (m_cleanCursor && *m_cleanCursor > m_cursor) {
-        m_cleanCursor.reset();
-    }
-    return {transaction.item, redoChanged};
+    auto item = m_layers.remove(m_pendingItem->id);
+    m_pendingItem.reset();
+    return item;
 }
 
 bool History::undo()
@@ -341,13 +349,9 @@ bool History::apply(HistoryDelta &delta, bool forward)
                 if (forward) {
                     return m_layers.insert(change.index, std::make_shared<LayerRecord>(change.after));
                 }
-                // Locks and visibility belong to the layer rather than to the snapshot that
-                // created it, so they travel with the record while it is out of the store.
-                m_layers.captureState(change.after);
                 return bool(m_layers.remove(change.after.id));
             } else if constexpr (std::is_same_v<T, RemoveLayer>) {
                 if (forward) {
-                    m_layers.captureState(change.before);
                     return bool(m_layers.remove(change.before.id));
                 }
                 return m_layers.insert(change.index, std::make_shared<LayerRecord>(change.before));
@@ -373,6 +377,8 @@ bool History::apply(HistoryDelta &delta, bool forward)
             } else if constexpr (std::is_same_v<T, ResizeCanvas>) {
                 m_canvas = forward ? change.after : change.before;
                 return true;
+            } else if constexpr (std::is_same_v<T, SetLayerState>) {
+                return m_layers.setState(change.id, forward ? change.after : change.before);
             } else {
                 static_assert(!sizeof(T), "Unhandled history delta");
             }

@@ -38,7 +38,11 @@ public:
     LayerId allocateLayerId();
 
     HistoryItem::shared_ptr beginLayer(const HistoryItem::shared_ptr &item);
-    ListsChangedResult finishPendingLayer();
+    // Record the pending layer as one transaction, optionally growing the canvas in the same step.
+    ListsChangedResult finishPendingLayer(const std::optional<CanvasState> &canvas = std::nullopt,
+                                          const std::optional<SelectionState> &selectionAfter = std::nullopt);
+    const HistoryTransaction *undoTransaction() const;
+    const HistoryTransaction *redoTransaction() const;
     HistoryItem::shared_ptr pendingItem() const;
 
     ListsChangedResult push(const HistoryItem::shared_ptr &item);
@@ -46,7 +50,8 @@ public:
     ListsChangedResult removeLayer(LayerId id);
     ListsChangedResult reorderLayer(LayerId id, qsizetype index);
     ListsChangedResult commit(HistoryTransaction transaction);
-    ItemReplacedResult pop();
+    // Remove the pending layer, if any. Never touches recorded history.
+    HistoryItem::shared_ptr discardPending();
     bool undo();
     bool redo();
     ListsChangedResult clearLists();

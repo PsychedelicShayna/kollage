@@ -36,6 +36,11 @@ public:
     void setSelectedItem(const HistoryItem::const_shared_ptr &item);
     // Resets the selected item, temp item and options.
     bool reset();
+    // Whether the wrapped layer's geometry and style may change (D32 property and layer lock).
+    bool canEditProperties() const;
+    // Whether the wrapped layer's text may change (D32 content and layer lock).
+    bool canEditContent() const;
+    void notifyAllProperties();
 };
 
 class AnnotationDocumentPrivate
@@ -83,14 +88,44 @@ public:
     HistoryItem::shared_ptr tempItem;
     QList<LayerId> selectedIds;
     LayerId primaryId = 0;
+    bool explicitSelection = false;
+    // Previews of an explicit transform session on several layers, or of an ordinary move.
     QHash<LayerId, HistoryItem::shared_ptr> groupTempItems;
     bool transformActive = false;
+    bool moveActive = false;
+    // A placement is a transform session on a pending inserted image (D31).
+    bool placementActive = false;
+    SelectionState placementSelectionBefore;
     bool autoJoinEnabled = false;
-    bool creationInProgress = false;
+    bool strokesAsLayers = false;
     int reportedLayerCount = 0;
-    LayerId autoJoinTargetId = 0;
-    void insertBaseLayer(const QImage &image, const QRectF &rect);
+    // The layer the screenshot or opened image arrived in, whatever its stack position.
+    LayerId baseId = 0;
+    // Changes whenever anything an effect could sample underneath it changes. Geometry-only edits
+    // of the gesture in progress keep it, so a blur being dragged out reuses its blurred backdrop.
+    quint64 backdropRevision = 1;
+    bool holdBackdropRevision = false;
+
+    // Where a press-time decision sends the finished item (D26/D29).
+    struct PaintPlan {
+        enum Kind {
+            Layer, // the item stays its own layer
+            Into, // burned into targetId
+            NewPaintLayer, // becomes a new "Paint N" raster layer
+        } kind = Layer;
+        LayerId targetId = 0;
+    };
+    // The gesture in progress: begun by beginItem() and owned until finishItem() or abort.
+    bool creationInProgress = false;
+    AnnotationTool::Tool creationTool = AnnotationTool::NoTool;
+    QPointF creationStart;
+    PaintPlan creationPlan;
+    // A text object waiting to be joined once its editing ends (D29).
+    LayerId deferredJoinId = 0;
+    PaintPlan deferredJoinPlan;
     History history;
+
+    void insertBaseLayer(const QImage &image, const QRectF &rect);
 
     AnnotationDocumentPrivate(AnnotationDocument *q)
         : q(q)
@@ -100,11 +135,24 @@ public:
     {
     }
 
-    // Set the canvas rect, device pixel ratio and image size, then reset the images.
-    void setCanvas(const QRectF &rect, qreal dpr, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
+    // Both canvas images for a state, allocated before anything is changed so that applying them
+    // cannot fail half way.
+    struct PreparedCanvas {
+        CanvasState state;
+        QImage background;
+        QImage annotations;
+    };
+    std::optional<PreparedCanvas> prepareCanvas(const CanvasState &state) const;
+    void applyCanvas(PreparedCanvas prepared, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
+    // prepareCanvas() followed by applyCanvas(); false leaves the document as it was.
+    bool setCanvas(const QRectF &rect, qreal dpr, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
+    // An empty document: no canvas, no images.
+    void resetCanvas();
     CanvasState canvasState() const;
     std::optional<CanvasState> grownCanvasForItem(const HistoryItem &item) const;
-    bool canAllocateCanvas(const CanvasState &state) const;
+    // Bring the canvas in line with history after a traversal. Returns false when it cannot be
+    // allocated, in which case the caller rolls the traversal back.
+    bool syncCanvasToHistory(const std::optional<QMatrix4x4> &transform);
 
     // Set the transform that should apply to the base and annotation images.
     // The canvasRect's position should not be included in the transform as a translation even
@@ -115,24 +163,48 @@ public:
     void setTransform(const QMatrix4x4 &newTransform);
 
     HistoryItem::shared_ptr popCurrentItem();
-    // Settle a layer left pending by an unfinished gesture, which History requires before it
-    // will accept any other transaction. An item the user never gave content (an empty text
-    // box, a zero-size rectangle) is scaffolding and is discarded; a valid one is a real
-    // gesture, so it is left alone and the caller's action is refused rather than committing
-    // the gesture early or throwing it away. Returns whether the pending slot is free.
+    // Settle whatever stands between the document and a new transaction: a placement is placed,
+    // a gesture left without its release is finished through its own plan, and an item the user
+    // never gave content (an empty text box) is discarded. Returns whether the pending slot is free.
     bool discardPendingScaffolding();
-    // Record the pending layer as its own transaction. Only for closing out a gesture that
-    // was abandoned without a release, such as when the next gesture starts on top of it.
-    bool finishPendingLayer();
     // Every lock change goes through here so the observers that depend on locks, including
     // merge availability, are told in one place.
     void notifyLayerLocksChanged();
+
+    // D32 effective locks.
+    bool contentLocked(const LayerRecord &layer) const;
+    bool propertyLocked(const LayerRecord &layer) const;
+    bool isBase(LayerId id) const;
+    // D26: where paint from a raster tool goes (forRaster), or D29: where a finished smart object
+    // is burned. For a raster tool a refused target emits rasterizeRequired or paintRejected and
+    // returns nullopt; for a smart object it silently means "stays its own layer".
+    std::optional<PaintPlan> resolvePaintTarget(bool forRaster);
+    QString nextPaintLabel() const;
+    // Burn the pending item according to plan and record it as one transaction.
+    bool finishPendingWithPlan(const PaintPlan &plan, const std::optional<CanvasState> &canvas, const std::optional<SelectionState> &selectionAfter);
+    // Burn an already recorded layer according to plan (deferred text auto-join).
+    bool joinRecordedLayer(LayerId id, const PaintPlan &plan);
+    void runDeferredJoin();
+    // Render the layers [first, end) within bounds into a new image; null on allocation failure.
+    QImage bakeRange(qsizetype first, qsizetype end, const QRectF &bounds) const;
+    static void makeRaster(LayerRecord &layer, const QRectF &bounds, const QImage &pixels);
+    // Commit a transaction and tell every observer. Returns whether it was recorded.
+    bool commitTransaction(HistoryTransaction transaction, bool restoreSelection = true);
+    void emitHistorySignals(const History::ListsChangedResult &result, bool wasModified);
+    bool setLayerState(LayerId id, const LayerState &state);
+    bool acceptPlacement();
+    void cancelPlacement();
+    // D30 ordinary move: preview without a transform session, commit once.
+    void previewMove(const QPointF &delta, LayerId transientId = 0);
+    void commitMove();
+    void cancelMove();
 
     // The first item with a mouse path intersecting the specified rectangle.
     // The rectangle is meant to be used as a way to make selecting an item more forgiving
     // by adding margins around the center of where the actual target point is.
     HistoryItem::const_shared_ptr itemAt(const QRectF &rect) const;
-    HistoryItem::const_shared_ptr renderedLayer(const HistoryItem::const_shared_ptr &layer) const;
+    // committed: ignore previews and the pending gesture, for exporting settled state.
+    HistoryItem::const_shared_ptr renderedLayer(const HistoryItem::const_shared_ptr &layer, bool committed = false) const;
     SelectionState selectionState() const;
     void setSelection(const SelectionState &selection, bool updateHistory = true, bool force = false);
     void restoreHistorySelection();
@@ -143,12 +215,12 @@ public:
     // Paint the annotations intersecting the region.
     // The region is expected to be in image coordinates.
     // If the span is not set, all annotations intersecting the region will be painted.
-    void paintAnnotations(QPainter *painter, const QRegion &imageRegion, qsizetype endLayer = -1, qsizetype startLayer = 0) const;
+    void paintAnnotations(QPainter *painter, const QRegion &imageRegion, qsizetype endLayer = -1, qsizetype startLayer = 0, bool committed = false) const;
 
     // Composite the base image and layers below the given exclusive index.
-    QImage rangeImage(qsizetype endLayer) const;
+    QImage rangeImage(qsizetype endLayer, bool committed = false) const;
 
-    bool addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas = std::nullopt);
+    bool addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas = std::nullopt, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
     bool reorderLayer(LayerId id, qsizetype index);
 
     // Repaint if rect size is more than 0x0 and intersects with the canvas.

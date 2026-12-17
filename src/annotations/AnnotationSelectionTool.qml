@@ -13,28 +13,35 @@ AnimatedLoader {
     id: root
     required property AnnotationViewport viewport
     readonly property AnnotationDocument document: viewport.document
-    readonly property bool shouldShow: enabled
-        && document.tool.type === AnnotationTool.SelectTool
-        && (viewport.rubberBandActive
-            || document.selectedItem.hasSelection
-                && (document.multipleSelection || (document.selectedItem.options & AnnotationTool.TextOption) === 0))
-    property bool dragging: root.shouldShow ? (item?.dragging ?? false) : false
-    property bool hovered: root.shouldShow ? (item?.hovered ?? false) : false
+    readonly property bool showTransform: enabled && (document?.transformActive ?? false)
+        && document.selectedItem.hasSelection
+    readonly property bool shouldShow: enabled && !!document
+        && (showTransform || document.tool.type === AnnotationTool.SelectTool
+            && (viewport.rubberBandActive || document.selectedItem.hasSelection))
+    property bool dragging: shouldShow && (item?.dragging ?? false)
+    property bool hovered: shouldShow && (item?.hovered ?? false)
+
+    function focusViewportForTransform(): void {
+        if (showTransform && viewport.visible) {
+            viewport.forceActiveFocus()
+        }
+    }
+    onShowTransformChanged: focusViewportForTransform()
 
     state: shouldShow ? "active" : "inactive"
 
     sourceComponent: Item {
         readonly property bool dragging: tlHandle.dragging || tHandle.dragging || trHandle.dragging
-                                      || lHandle.dragging || rHandle.dragging
-                                      || blHandle.dragging || bHandle.dragging || brHandle.dragging
+            || lHandle.dragging || rHandle.dragging || blHandle.dragging || bHandle.dragging
+            || brHandle.dragging || rotateHandle.dragging
         readonly property bool hovered: tlHandle.hovered || tHandle.hovered || trHandle.hovered
-                                     || lHandle.hovered || rHandle.hovered
-                                     || blHandle.hovered || bHandle.hovered || brHandle.hovered
+            || lHandle.hovered || rHandle.hovered || blHandle.hovered || bHandle.hovered
+            || brHandle.hovered || rotateHandle.hovered
 
         LayoutMirroring.enabled: false
         LayoutMirroring.childrenInherit: true
 
-        focus: true
+        enabled: root.shouldShow
 
         Rectangle {
             x: root.viewport.rubberBand.x
@@ -50,132 +57,188 @@ AnimatedLoader {
 
         P.DashedOutline {
             id: outline
-            svgPath: root.document.selectionPath.svgPath
+            svgPath: root.shouldShow ? root.document.selectionPath.svgPath : ""
             // Invisible when empty because of scaling/flickering issues when the path becomes empty
-            visible: !root.document.selectionPath.empty
-            strokeWidth: Utils.clamp(Utils.dprRound(1, Screen.devicePixelRatio),
-                                     1 / Screen.devicePixelRatio) / Utils.combinedScale(root.document.transform) / root.viewport.scale
+            visible: root.shouldShow && !root.document.selectionPath.empty
+            strokeWidth: root.shouldShow ? Utils.clamp(Utils.dprRound(1, Screen.devicePixelRatio),
+                1 / Screen.devicePixelRatio) / Utils.combinedScale(root.document.transform) / root.viewport.scale : 1
             transformOrigin: Item.TopLeft
             transform: Matrix4x4 {
-                matrix: root.document.renderTransform
+                matrix: root.document?.renderTransform ?? Qt.matrix4x4()
             }
             containsMode: Outline.FillContains
             HoverHandler {
-                enabled: root.document.transformActive
+                enabled: root.showTransform
                 cursorShape: Qt.SizeAllCursor
             }
         }
 
-        component ResizeHandle: P.Handle {
+        component TransformHandle: P.Handle {
             id: handle
-            readonly property alias dragging: dragHandler.active
-            readonly property alias hovered: hoverHandler.hovered
+            readonly property bool rotating: edges === 0
+            readonly property alias dragging: pointer.pressed
+            readonly property alias hovered: pointer.containsMouse
 
-            // For visibility when the outline is not very rectangular
             strokeWidth: 1 / Screen.devicePixelRatio / root.viewport.scale
-            x: relativeXForEdges(parent, edges)
-                + xOffsetForEdges(strokeWidth, edges)
-            y: relativeYForEdges(parent, edges)
-                + yOffsetForEdges(strokeWidth, edges)
+            visualWidth: dprRoundEven(rotating ? Kirigami.Units.iconSizes.smallMedium
+                : Kirigami.Units.iconSizes.small) / root.viewport.scale
+            visualHeight: visualWidth
+            x: rotating ? (parent.width - width) / 2
+                : relativeXForEdges(parent, edges) + xOffsetForEdges(strokeWidth, edges)
+            y: rotating ? -height - transformHandles.rotateGap
+                : relativeYForEdges(parent, edges) + yOffsetForEdges(strokeWidth, edges)
 
-            visible: root.document.transformActive
-                && root.document.selectedItem.hasSelection
-                && (root.document.selectedItem.options & AnnotationTool.NumberOption) === 0
-                && (!root.document.multipleSelection || (edges & (Qt.LeftEdge | Qt.RightEdge)) !== 0
-                    && (edges & (Qt.TopEdge | Qt.BottomEdge)) !== 0)
-            enabled: visible
+            MouseArea {
+                id: pointer
+                property point lastDocumentPos
+                property int effectiveEdges
 
-            HoverHandler {
-                id: hoverHandler
-                margin: dragHandler.margin
-                cursorShape: {
-                    if (enabled) {
-                        return handle.cursorShapeForEdges(handle.edges)
-                    } else {
-                        return undefined
+                anchors.fill: parent
+                acceptedButtons: Qt.LeftButton
+                hoverEnabled: true
+                // Consume the press here, before the viewport can start a move or creation.
+                preventStealing: true
+                cursorShape: handle.rotating ? (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor)
+                    : handle.cursorShapeForEdges(handle.edges)
+
+                function documentPoint(mouse: MouseEvent): point {
+                    const local = Utils.dprRound(mapToItem(root.viewport, mouse.x, mouse.y), Screen.devicePixelRatio)
+                    const viewportRect = root.viewport.viewportRect
+                    // Match viewport hit testing: apply the viewport offset before the inverse transform.
+                    return root.document.inputTransform.map(Qt.point(local.x + viewportRect.x, local.y + viewportRect.y))
+                }
+
+                onPressed: (mouse) => {
+                    if (!root.showTransform) {
+                        mouse.accepted = false
+                        return
+                    }
+                    root.viewport.forceActiveFocus(Qt.MouseFocusReason)
+                    lastDocumentPos = documentPoint(mouse)
+                    effectiveEdges = handle.edges
+                }
+                onPositionChanged: (mouse) => {
+                    if (!pressed || !root.showTransform) {
+                        return
+                    }
+                    // Local coordinates move with the handle. Measure both positions in the document.
+                    const previous = lastDocumentPos
+                    const current = documentPoint(mouse)
+                    if (current.x === previous.x && current.y === previous.y) {
+                        return
+                    }
+                    lastDocumentPos = current
+                    if (!handle.rotating) {
+                        const resize = Utils.handleResizeProperties(current.x - previous.x,
+                            current.y - previous.y, effectiveEdges, root.document,
+                            root.document.multipleSelection || root.document.selectedItem.image,
+                            (mouse.modifiers & Qt.ControlModifier) !== 0)
+                        if (resize.matrix !== undefined) {
+                            effectiveEdges = resize.edges
+                            root.document.applySelectionTransform(resize.matrix)
+                        }
+                        return
+                    }
+
+                    const bounds = root.document.selectionGeometryBounds
+                    const cx = bounds.x + bounds.width / 2
+                    const cy = bounds.y + bounds.height / 2
+                    const ax = previous.x - cx
+                    const ay = previous.y - cy
+                    const bx = current.x - cx
+                    const by = current.y - cy
+                    if ((ax === 0 && ay === 0) || (bx === 0 && by === 0)) {
+                        return
+                    }
+                    // atan2(cross, dot) gives the signed incremental angle across the ±180° seam.
+                    const angle = Math.atan2(ax * by - ay * bx, ax * bx + ay * by) * 180 / Math.PI
+                    if (angle !== 0 && Number.isFinite(angle)) {
+                        let matrix = Qt.matrix4x4()
+                        matrix.rotate(angle, Qt.vector3d(0, 0, 1))
+                        // The document applies this delta about the geometry centre.
+                        root.document.applySelectionTransform(matrix)
                     }
                 }
             }
-            DragHandler {
-                id: dragHandler
-                property point lastDocumentPos
-                property int effectiveEdges: 0
-                margin: Math.min(handle.parent.width, handle.parent.height) < 12 ? 0 : 4
-                target: null
-                dragThreshold: 0
-                onActiveTranslationChanged: if (active && lastDocumentPos !== undefined) {
-                    // We use the difference between the current document position
-                    // and a stored document press position instead of activeTranslation
-                    // so that the real translation can be tracked regardless of how the view is scaled.
-                    let documentMousePos = Utils.sceneToDocumentPoint(centroid.scenePosition, root.viewport)
-                    // We want the relative mouse movement since the last onActiveTranslationChanged
-                    const map = Utils.handleResizeProperties(documentMousePos.x - lastDocumentPos.x,
-                                                             documentMousePos.y - lastDocumentPos.y,
-                                                             effectiveEdges,
-                                                             root.document,
-                                                             root.document.multipleSelection
-                                                                 || root.document.selectedItem.image,
-                                                             centroid.modifiers & Qt.ControlModifier)
-                    effectiveEdges = map.edges
-                    root.document.applySelectionTransform(map.matrix)
-                    lastDocumentPos = documentMousePos;
-                }
-                // DragHandler::activeChanged is emitted before DragHandler::translationChanged.
-                // HandlerPoint is completely updated, so we don't want to do onCentroidChanged.
-                // Otherwise, we would update our document press position when we don't want to.
-                onActiveChanged: if (active) {
-                    lastDocumentPos = Utils.sceneToDocumentPoint(centroid.scenePressPosition, root.viewport)
-                    effectiveEdges = handle.edges
-                }
-            }
         }
+
         Item {
-            id: resizeHandles
-            property rect rect: Qt.rect(0, 0, 0, 0)
-            Binding on rect {
-                value: root.document.renderTransform.mapRect(root.document.selectionBounds)
-                when: root.shouldShow
-                restoreMode: Binding.RestoreNone
+            id: transformHandles
+            readonly property rect rect: root.showTransform
+                ? root.document.renderTransform.mapRect(root.document.selectionBounds) : Qt.rect(0, 0, 0, 0)
+            readonly property real rotateGap: Kirigami.Units.mediumSpacing / root.viewport.scale
+            // Keep all eight resize targets separate even for tiny objects at low zoom.
+            readonly property real minimumSpan: 2 * (tHandle.width + rotateGap)
+            x: rect.x + (rect.width - width) / 2
+            y: rect.y + (rect.height - height) / 2
+            width: Math.max(rect.width, minimumSpan)
+            height: Math.max(rect.height, minimumSpan)
+            visible: root.showTransform
+            enabled: visible
+
+            P.Outline {
+                anchors.fill: parent
+                strokeColor: Kirigami.Theme.highlightColor
+                strokeWidth: tHandle.strokeWidth
             }
-            x: rect.x
-            y: rect.y
-            width: rect.width
-            height: rect.height
-            ResizeHandle {
+
+            Rectangle {
+                x: (parent.width - width) / 2
+                y: rotateHandle.y + rotateHandle.height
+                width: tHandle.strokeWidth
+                height: parent.rotateGap
+                color: Kirigami.Theme.highlightColor
+            }
+
+            TransformHandle {
+                id: rotateHandle
+                Accessible.name: qsTr("Rotate")
+
+                Kirigami.Icon {
+                    anchors.centerIn: parent
+                    width: Kirigami.Units.iconSizes.small / root.viewport.scale
+                    height: width
+                    source: "transform-rotate"
+                    isMask: true
+                    color: rotateHandle.strokeColor
+                }
+            }
+            TransformHandle {
                 id: tlHandle
                 edges: Qt.TopEdge | Qt.LeftEdge
             }
-            ResizeHandle {
+            TransformHandle {
                 id: tHandle
                 edges: Qt.TopEdge
             }
-            ResizeHandle {
+            TransformHandle {
                 id: trHandle
                 edges: Qt.TopEdge | Qt.RightEdge
             }
-            ResizeHandle {
+            TransformHandle {
                 id: lHandle
                 edges: Qt.LeftEdge
             }
-            ResizeHandle {
+            TransformHandle {
                 id: rHandle
                 edges: Qt.RightEdge
             }
-            ResizeHandle {
+            TransformHandle {
                 id: blHandle
                 edges: Qt.BottomEdge | Qt.LeftEdge
             }
-            ResizeHandle {
+            TransformHandle {
                 id: bHandle
                 edges: Qt.BottomEdge
             }
-            ResizeHandle {
+            TransformHandle {
                 id: brHandle
                 edges: Qt.BottomEdge | Qt.RightEdge
             }
         }
-        Component.onCompleted: forceActiveFocus()
     }
+
+    Component.onCompleted: focusViewportForTransform()
 }
 
 

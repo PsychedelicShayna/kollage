@@ -222,12 +222,45 @@ bool AnnotationTool::isNoTool() const
 
 bool AnnotationTool::isMetaTool() const
 {
-    return d->type > NoTool && d->type < FreehandTool;
+    switch (d->type) {
+    case CropTool:
+    case SelectTool:
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool AnnotationTool::isCreationTool() const
 {
-    return d->type > SelectTool && d->type < ImageTool;
+    switch (d->type) {
+    case FreehandTool:
+    case HighlighterTool:
+    case LineTool:
+    case ArrowTool:
+    case RectangleTool:
+    case EllipseTool:
+    case BlurTool:
+    case PixelateTool:
+    case TextTool:
+    case NumberTool:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool AnnotationTool::isRasterTool() const
+{
+    switch (d->type) {
+    case FreehandTool:
+    case HighlighterTool:
+    case BlurTool:
+    case PixelateTool:
+        return true;
+    default:
+        return false;
+    }
 }
 
 AnnotationTool::Options AnnotationTool::options() const

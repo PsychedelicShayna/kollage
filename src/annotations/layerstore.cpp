@@ -133,11 +133,14 @@ LayerRecord::shared_ptr LayerStore::remove(LayerId id, qsizetype *index)
     return m_layers.takeAt(found);
 }
 
-void LayerStore::captureState(LayerRecord &record) const
+bool LayerStore::setState(LayerId id, const LayerState &state)
 {
-    if (const auto current = find(record.id)) {
-        record.setState(current->state());
+    const auto current = find(id);
+    if (!current) {
+        return false;
     }
+    current->setState(state);
+    return true;
 }
 
 bool LayerStore::update(const LayerRecord &layer)
@@ -146,8 +149,8 @@ bool LayerStore::update(const LayerRecord &layer)
     if (!current) {
         return false;
     }
-    // An update carries content from a history snapshot that necessarily predates every lock
-    // and visibility change made since it was recorded, so the live state survives it.
+    // An update replaces content. Locks and visibility only change through SetLayerState, so a
+    // content snapshot taken before an unrelated state change must not revert that change.
     const auto state = current->state();
     *current = layer;
     current->setState(state);
@@ -194,14 +197,12 @@ LayerModel::LayerModel(AnnotationDocument *document)
     });
     connect(document, &AnnotationDocument::layerLocksChanged, this, [this] {
         if (rowCount() > 0) {
-            Q_EMIT dataChanged(index(0), index(rowCount() - 1), {LayerLockedRole, ContentLockedRole, PropertyLockedRole});
+            Q_EMIT dataChanged(index(0), index(rowCount() - 1), {LayerLockedRole, ContentLockedRole, PropertyLockedRole, HiddenRole});
         }
     });
-    connect(document, &AnnotationDocument::layerVisibilityChanged, this, [this](LayerId id) {
-        const auto zIndex = m_document->d->history.layerStore().indexOf(id);
-        if (zIndex >= 0) {
-            const auto row = rowCount() - zIndex - 1;
-            Q_EMIT dataChanged(index(row), index(row), {HiddenRole, SelectedRole, PrimaryRole});
+    connect(document, &AnnotationDocument::layerVisibilityChanged, this, [this] {
+        if (rowCount() > 0) {
+            Q_EMIT dataChanged(index(0), index(rowCount() - 1), {HiddenRole, SelectedRole, PrimaryRole});
         }
     });
 }
@@ -228,7 +229,7 @@ QVariant LayerModel::data(const QModelIndex &index, int role) const
     case KindRole:
         return static_cast<int>(layer->kind);
     case LabelRole:
-        return layerLabel(layer->kind);
+        return layer->label.isEmpty() ? layerLabel(layer->kind) : layer->label;
     case ZIndexRole:
         return zIndex;
     case SelectedRole:
@@ -236,7 +237,7 @@ QVariant LayerModel::data(const QModelIndex &index, int role) const
     case PrimaryRole:
         return m_document->d->primaryId == layer->id;
     case LayerLockedRole:
-        return layer->layerLocked || zIndex == 0;
+        return layer->layerLocked;
     case ContentLockedRole:
         return layer->contentLocked;
     case PropertyLockedRole:
