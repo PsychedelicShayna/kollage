@@ -9,8 +9,8 @@
 
 BUILD_DIR ?= build
 DIST_DIR  ?= dist
-# makepkg refuses to run as root, so under sudo we hand that step back to the real user.
-AS_USER := $(if $(SUDO_USER),sudo -u "$(SUDO_USER)")
+# makepkg refuses to run as root, so under sudo we hand every packaging step back to the real user.
+AS_USER := $(if $(and $(SUDO_USER),$(filter 0,$(shell id -u))),sudo -u "$(SUDO_USER)")
 PACMAN     := $(if $(filter 0,$(shell id -u)),pacman,sudo pacman)
 
 .PHONY: all build test package install clean
