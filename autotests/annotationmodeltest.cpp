@@ -1033,10 +1033,28 @@ void AnnotationModelTest::reselectingAnObjectExposesItsProperties()
     QImage base(40, 40, QImage::Format_ARGB32_Premultiplied);
     base.fill(Qt::white);
     document.setBaseImage(base);
+    // A host reacting to the edit can reselect the same layer before finishItem restores
+    // the history selection. Check the properties there: waiting for finishItem to return
+    // would let the later refresh conceal a broken same-id selection.
+    LayerId reselected = 0;
+    const auto connection = connect(&document, &AnnotationDocument::repaintNeeded, &document, [&] {
+        auto *wrapper = document.selectedItemWrapper();
+        if (document.undoStackDepth() != 1 || !document.primaryLayerId() || wrapper->hasSelection()) {
+            return;
+        }
+        reselected = document.primaryLayerId();
+        document.selectLayer(reselected);
+        QVERIFY(wrapper->hasSelection());
+        QVERIFY(wrapper->options() & AnnotationTool::StrokeOption);
+        QVERIFY(wrapper->options() & AnnotationTool::FillOption);
+    });
     const auto rectangle = drawRectangle(document, {4, 4, 16, 16}, Qt::red);
+    disconnect(connection);
+    QVERIFY(reselected);
+    QCOMPARE(reselected, rectangle);
 
-    // Finishing an item clears the wrapper while the id stays selected, so the object used
-    // to report no editable properties until something else was selected first.
+    document.deselectItem();
+    QVERIFY(!document.selectedItemWrapper()->hasSelection());
     document.tool()->setType(AnnotationTool::SelectTool);
     document.selectLayer(rectangle);
     QVERIFY(document.selectedItemWrapper()->hasSelection());
