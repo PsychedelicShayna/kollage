@@ -108,6 +108,7 @@ public:
      * \value BlurTool
      * \value PixelateTool
      * \value TextTool
+     * \value NumberTool
      * \value ImageTool
      * \value DiamondTool
      * \value EraserTool

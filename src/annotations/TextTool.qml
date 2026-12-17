@@ -115,12 +115,15 @@ AnimatedLoader {
             }
             const select = (event.modifiers & Qt.ShiftModifier) !== 0
             const cell = verticalCursor
+            // Probe the middle of the target column: its left edge, computed as c * columnWidth,
+            // can round to just below the boundary and land in the column before it.
+            const middle = cell.x + cell.width / 2
             let target
             switch (event.key) {
-            case Qt.Key_Up: target = Qt.point(cell.x, cell.y - cell.height); break
-            case Qt.Key_Down: target = Qt.point(cell.x, cell.y + cell.height); break
-            case Qt.Key_Left: target = Qt.point(cell.x - cell.width, cell.y); break
-            case Qt.Key_Right: target = Qt.point(cell.x + cell.width, cell.y); break
+            case Qt.Key_Up: target = Qt.point(middle, cell.y - cell.height); break
+            case Qt.Key_Down: target = Qt.point(middle, cell.y + cell.height); break
+            case Qt.Key_Left: target = Qt.point(middle - cell.width, cell.y); break
+            case Qt.Key_Right: target = Qt.point(middle + cell.width, cell.y); break
             default: return
             }
             moveVertically(root.document.selectedItem.textPositionAt(target), select)
