@@ -132,9 +132,8 @@ public:
         } else if ((portrait && !hEdge) || (vEdge)) {
             size = {std::abs(size.height()) * ratio * std::copysign(1.0, size.width()), size.height()};
         } else if (square) {
-            auto w = std::abs(std::sqrt(rect.width() * rect.height() / ratio));
-            auto h = std::abs(std::sqrt(rect.width() * rect.height() * ratio));
-            size = {w * std::copysign(1.0, size.width()), h * std::copysign(1.0, size.height())};
+            const auto side = std::sqrt(std::abs(rect.width() * rect.height()));
+            size = {std::copysign(side, size.width()), std::copysign(side, size.height())};
         }
         auto wdiff = size.width() - rect.width();
         auto hdiff = size.height() - rect.height();
@@ -157,9 +156,11 @@ public:
         if (ratio <= 0) {
             return rect;
         }
-        auto w = std::sqrt(rect.width() * rect.height() * ratio);
-        auto h = std::sqrt(rect.width() * rect.height() / ratio);
-        return {rect.x(), rect.y(), w, h};
+        const auto area = std::abs(rect.width() * rect.height());
+        const auto w = std::sqrt(area * ratio);
+        const auto h = std::sqrt(area / ratio);
+        // Keep the press point as the origin of the signed drag rectangle.
+        return {rect.x(), rect.y(), std::copysign(w, rect.width()), std::copysign(h, rect.height())};
     }
 
     /*!
@@ -193,14 +194,18 @@ public:
 
         auto &geometryTrait = std::get<Traits::Geometry::Opt>(traits);
         auto &visualTrait = std::get<Traits::Visual::Opt>(traits);
-        QImage shadow(visualTrait->rect.size().toSize() * devicePixelRatio, QImage::Format_RGBA8888_Premultiplied);
+        const auto pixelSize = visualTrait->rect.size() * devicePixelRatio;
+        QImage shadow(qCeil(pixelSize.width()), qCeil(pixelSize.height()), QImage::Format_RGBA8888_Premultiplied);
+        if (shadow.isNull()) {
+            return {};
+        }
+        shadow.setDevicePixelRatio(devicePixelRatio);
         shadow.fill(Qt::transparent);
         QPainter p(&shadow);
         p.setRenderHint(QPainter::Antialiasing);
         p.setCompositionMode(QPainter::CompositionMode_Source);
         p.setPen(Qt::NoPen);
         p.setBrush(Qt::NoBrush);
-        p.scale(devicePixelRatio, devicePixelRatio);
         p.translate(-visualTrait->rect.topLeft() //
                     + QPointF{Traits::Shadow::xOffset, Traits::Shadow::yOffset});
 
@@ -238,7 +243,8 @@ public:
             // Color emojis don't get semi-transparent shadows with a semi-transparent pen.
             // setOpacity disables sub-pixel text antialiasing, but we don't need sub-pixel AA here.
             p.setOpacity(alpha * textTrait->brush.color().alphaF());
-            p.drawText(geometryTrait->path.boundingRect(), textTrait->textFlags(), textTrait->text());
+            p.setTransform(textTrait->transform, true);
+            p.drawText(textTrait->layoutRect, textTrait->textFlags(), textTrait->text());
         }
         p.end();
         const int radius = qRound(Traits::Shadow::radius * devicePixelRatio);

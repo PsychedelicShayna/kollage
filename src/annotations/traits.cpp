@@ -10,8 +10,6 @@
 #include "stackblur.h"
 #include "utils.h"
 
-using namespace Qt::StringLiterals;
-
 // Whether the values of the traits without std::optional are considered valid.
 bool Traits::Geometry::isValid() const
 {
@@ -99,11 +97,16 @@ QString Traits::Text::text() const
 
 // ImageEffects
 
-static const auto strengthKey = u"strength"_s;
-
-static QString strengthString(qreal strength)
+static QImage effectTile(const QImage &backing, const QRectF &rect)
 {
-    return QString::number(strength, 'f', std::numeric_limits<qreal>::digits10);
+    if (backing.isNull()) {
+        return {};
+    }
+    const auto pixels = Utils::rectScaled(rect, backing.devicePixelRatio()).toAlignedRect();
+    if (pixels.isEmpty()) {
+        return {};
+    }
+    return pixels == backing.rect() ? backing : backing.copy(pixels);
 }
 
 #ifdef Q_OS_WIN
@@ -140,10 +143,11 @@ void Traits::ImageEffects::Blur::setStrength(qreal strength)
     m_backingStoreCache = {};
 }
 
-QImage Traits::ImageEffects::Blur::image(const std::function<QImage()> &getImage, const QRectF &rect, qreal dpr) const
+QImage Traits::ImageEffects::Blur::image(const std::function<QImage()> &getImage, const QRectF &rect, qreal dpr, quint64 backdropRevision) const
 {
-    if (getImage && (m_backingStoreCache.isNull() || m_backingStoreCache.devicePixelRatio() != dpr)) {
-        m_backingStoreCache = getImage();
+    if (m_backingStoreCache.isNull() || m_backingStoreCache.devicePixelRatio() != dpr || m_backdropRevision != backdropRevision) {
+        m_backdropRevision = backdropRevision;
+        m_backingStoreCache = getImage ? getImage() : QImage{};
         if (m_backingStoreCache.isNull()) {
             return m_backingStoreCache;
         }
@@ -156,11 +160,7 @@ QImage Traits::ImageEffects::Blur::image(const std::function<QImage()> &getImage
         StackBlur::blur(m_backingStoreCache, radius, radius);
         m_backingStoreCache.setDevicePixelRatio(dpr);
     }
-    QRect copyRect = Utils::rectScaled(rect, m_backingStoreCache.devicePixelRatio()).toAlignedRect();
-    if (copyRect.size() != m_backingStoreCache.size()) {
-        return m_backingStoreCache.copy(copyRect);
-    }
-    return m_backingStoreCache;
+    return effectTile(m_backingStoreCache, rect);
 }
 
 Traits::ImageEffects::Pixelate::Pixelate(qreal strength)
@@ -183,13 +183,11 @@ void Traits::ImageEffects::Pixelate::setStrength(qreal strength)
     m_backingStoreCache = {};
 }
 
-QImage Traits::ImageEffects::Pixelate::image(const std::function<QImage()> &getImage, const QRectF &rect, qreal dpr) const
+QImage Traits::ImageEffects::Pixelate::image(const std::function<QImage()> &getImage, const QRectF &rect, qreal dpr, quint64 backdropRevision) const
 {
-    if ((m_backingStoreCache.isNull() //
-         || m_backingStoreCache.devicePixelRatio() != dpr //
-         || m_backingStoreCache.text(strengthKey).toDouble() != m_strength)
-        && getImage) {
-        m_backingStoreCache = getImage();
+    if (m_backingStoreCache.isNull() || m_backingStoreCache.devicePixelRatio() != dpr || m_backdropRevision != backdropRevision) {
+        m_backdropRevision = backdropRevision;
+        m_backingStoreCache = getImage ? getImage() : QImage{};
         if (m_backingStoreCache.isNull()) {
             return m_backingStoreCache;
         }
@@ -205,13 +203,8 @@ QImage Traits::ImageEffects::Pixelate::image(const std::function<QImage()> &getI
         m_backingStoreCache = m_backingStoreCache.transformed(scaleDown, Qt::SmoothTransformation);
         m_backingStoreCache = m_backingStoreCache.transformed(scaleUp, Qt::FastTransformation);
         m_backingStoreCache.setDevicePixelRatio(dpr);
-        m_backingStoreCache.setText(strengthKey, strengthString(m_strength));
     }
-    QRect copyRect = Utils::rectScaled(rect, m_backingStoreCache.devicePixelRatio()).toAlignedRect();
-    if (copyRect.size() != m_backingStoreCache.size()) {
-        return m_backingStoreCache.copy(copyRect);
-    }
-    return m_backingStoreCache;
+    return effectTile(m_backingStoreCache, rect);
 }
 
 // Functions
@@ -261,7 +254,7 @@ QPainterPath Traits::arrowHead(const QLineF &mainLine, qreal strokeWidth)
     return path;
 }
 
-QPainterPath Traits::createTextPath(const OptTuple &traits)
+QPainterPath Traits::createTextPath(OptTuple &traits)
 {
     auto &geometry = std::get<Geometry::Opt>(traits);
     auto &text = std::get<Text::Opt>(traits);
@@ -289,14 +282,15 @@ QPainterPath Traits::createTextPath(const OptTuple &traits)
         rect.adjust(-margin, -margin, margin, margin);
         path.addEllipse(rect);
     }
-    return path;
+    text->layoutRect = rect;
+    return text->transform.isIdentity() ? path : text->transform.map(path);
 }
 
 QPainterPath Traits::createStrokePath(const OptTuple &traits, const QPen *otherPen)
 {
     auto &geometry = std::get<Geometry::Opt>(traits);
     auto &stroke = std::get<Stroke::Opt>(traits);
-    if (!geometry && !stroke) {
+    if (!geometry || !stroke) {
         return {};
     }
     const auto &pen = otherPen ? *otherPen : stroke->pen;
@@ -403,27 +397,17 @@ void clearForInitHelper(Traits::OptTuple &traits)
         trait.path.clear();
     } else if constexpr (std::same_as<T, Traits::Text>) {
         auto &geometry = std::get<Traits::Geometry::Opt>(traits);
-        if (!geometry) {
+        if (!geometry || geometry->path.isEmpty()) {
             return;
         }
+        // Creation may move the (untransformed) geometry directly before reinitializing.
+        // After a transform its bounding rect no longer gives us an authored anchor.
+        const auto bounds = trait.transform.isIdentity() ? geometry->path.boundingRect() : trait.layoutRect;
         if (trait.index() == Traits::Text::String) {
-            QFontMetricsF fm(trait.font);
-            // TODO: RTL language reversal
-            QPointF topLeft;
-            if (geometry->path.elementCount() == 1) {
-                topLeft = geometry->path.elementAt(0);
-            } else {
-                topLeft = geometry->path.boundingRect().topLeft();
-            }
-            geometry->path = QPainterPath{topLeft + QPointF{0, fm.height() / 2}};
+            const QFontMetricsF fm(trait.font);
+            geometry->path = QPainterPath{bounds.topLeft() + QPointF{0, fm.height() / 2}};
         } else if (trait.index() == Traits::Text::Number) {
-            QPointF point;
-            if (geometry->path.elementCount() == 1) {
-                point = geometry->path.elementAt(0);
-            } else {
-                point = geometry->path.boundingRect().center();
-            }
-            geometry->path = QPainterPath{point};
+            geometry->path = QPainterPath{bounds.center()};
         }
     }
 }
@@ -449,27 +433,23 @@ void Traits::transformTraits(const QTransform &transform, OptTuple &traits)
     }
     auto &geometry = std::get<Geometry::Opt>(traits);
     auto &text = std::get<Text::Opt>(traits);
-    bool onlyTranslating = transform.type() == QTransform::TxTranslate || text;
-    if (geometry && onlyTranslating) {
-        geometry->path.translate(transform.dx(), transform.dy());
-    } else if (geometry) {
-        geometry->path = transform.map(geometry->path);
+    const bool onlyTranslating = transform.type() == QTransform::TxTranslate;
+    if (text) {
+        text->transform *= transform;
+    }
+    // A text path containing only its anchor still uses authored coordinates.
+    if (geometry && (!text || !geometry->path.isEmpty())) {
+        if (onlyTranslating) {
+            geometry->path.translate(transform.dx(), transform.dy());
+        } else {
+            geometry->path = transform.map(geometry->path);
+        }
     }
     auto &interactive = std::get<Interactive::Opt>(traits);
     if (interactive && onlyTranslating) {
         interactive->path.translate(transform.dx(), transform.dy());
     } else if (interactive) {
         interactive->path = transform.map(interactive->path);
-    }
-    auto &visual = std::get<Visual::Opt>(traits);
-    if (visual && onlyTranslating) {
-        // This is dependent on other traits, but as long as all traits have,
-        // the same transformations, transforming at this time should be fine.
-        visual->rect.translate(transform.dx(), transform.dy());
-    } else if (geometry) {
-        // This is dependent on other traits, but as long as all traits have,
-        // the same transformations, transforming at this time should be fine.
-        visual->rect = transform.mapRect(visual->rect);
     }
     auto &stroke = std::get<Stroke::Opt>(traits);
     if (stroke && onlyTranslating) {
@@ -478,6 +458,13 @@ void Traits::transformTraits(const QTransform &transform, OptTuple &traits)
         stroke->path.translate(transform.dx(), transform.dy());
     } else if (stroke) {
         stroke->path = transform.map(stroke->path);
+    }
+    auto &visual = std::get<Visual::Opt>(traits);
+    if (visual && onlyTranslating) {
+        visual->rect.translate(transform.dx(), transform.dy());
+    } else if (visual) {
+        // Recompute bounds so the shadow margin stays in document pixels.
+        visual->rect = geometry ? createVisualRect(traits) : transform.mapRect(visual->rect);
     }
 }
 
