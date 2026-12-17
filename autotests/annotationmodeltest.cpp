@@ -86,6 +86,7 @@ private Q_SLOTS:
     void eraserClearsOnlyItsRasterTarget();
     void verticalTextUsesUprightColumns();
     void fittingAndScalingArePlacementPreviews();
+    void previewGrowthIsRecordedOnlyAsShownAtEnter();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -2837,6 +2838,69 @@ void AnnotationModelTest::fittingAndScalingArePlacementPreviews()
     QCOMPARE(document.canvasRect(), QRectF(0, 0, 40, 30));
     QCOMPARE(document.renderToImage(), committed);
     QVERIFY(!document.fitCanvasToLayer(placed));
+}
+
+// D34: growth shown during a placement is only ever the committed canvas plus where the image is
+// now. Dragging it back in shrinks it again, clearing never keeps it, and Scale fits a rotated
+// document's canvas as shown, so none of them can leave a canvas the user did not accept.
+void AnnotationModelTest::previewGrowthIsRecordedOnlyAsShownAtEnter()
+{
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({40, 30}, Qt::white));
+    const QRectF original(0, 0, 40, 30);
+    QMatrix4x4 out;
+    out.translate(30, 0);
+    QMatrix4x4 back;
+    back.translate(-29, 0);
+
+    // Out past the edge and released: the canvas shown grows. Back in before Enter: it shrinks
+    // on the next release, and Enter, released or not, records no growth.
+    for (const bool releasedBack : {true, false}) {
+        const auto id = document.insertImage(filledImage({10, 10}, Qt::blue), QPointF(20, 10));
+        QVERIFY(id);
+        document.applySelectionTransform(out);
+        QVERIFY(document.growCanvasToSelection());
+        QCOMPARE(document.canvasRect(), QRectF(0, 0, 60, 30));
+        document.applySelectionTransform(back);
+        if (releasedBack) {
+            QVERIFY(document.growCanvasToSelection());
+            QCOMPARE(document.canvasRect(), original);
+        }
+        QVERIFY(document.commitSelectionTransform());
+        QCOMPARE(document.canvasRect(), original);
+        document.undo();
+        QCOMPARE(document.canvasRect(), original);
+    }
+
+    // Clearing during a grown placement keeps the committed canvas, not the preview.
+    const auto tall = document.insertImage(filledImage({20, 50}, Qt::red), QPointF(30, -5));
+    QVERIFY(document.fitCanvasToLayer(tall));
+    QCOMPARE(document.canvasRect(), QRectF(0, -5, 50, 50));
+    document.clearAnnotations();
+    QCOMPARE(document.canvasRect(), original);
+    const auto cleared = document.renderToImage();
+    QCOMPARE(cleared.size(), QSize(40, 30));
+    QCOMPARE(cleared.pixelColor(35, 5), QColor(Qt::white));
+    QCOMPARE(document.layerCount(), 1);
+    QCOMPARE(document.undoStackDepth(), 0);
+    QCOMPARE(document.redoStackDepth(), 0);
+    QVERIFY(!document.placementActive());
+
+    // Scale after Fit takes the fit back, and on a document rotated by 45° the scaled image fits
+    // the canvas as shown: Enter does not grow it.
+    AnnotationDocument rotated;
+    rotated.setBaseImage(filledImage({100, 100}, Qt::white));
+    QMatrix4x4 turn;
+    turn.rotate(45, 0, 0, 1);
+    rotated.applyTransform(turn);
+    const auto turned = rotated.canvasRect();
+    const auto big = rotated.insertImage(filledImage({150, 150}, Qt::blue), QPointF(-25, -25));
+    QVERIFY(rotated.fitCanvasToLayer(big));
+    QVERIFY(rotated.canvasRect() != turned);
+    QVERIFY(rotated.scaleLayerToCanvas(big));
+    QCOMPARE(rotated.canvasRect(), turned);
+    QVERIFY(rotated.commitSelectionTransform());
+    QCOMPARE(rotated.canvasRect(), turned);
 }
 
 #include "annotationmodeltest.moc"

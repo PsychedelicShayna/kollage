@@ -50,6 +50,17 @@ QRectF snapOutward(const QRectF &rect, qreal dpr)
     return QRectF(QPointF(left, top), QPointF(right, bottom));
 }
 
+// The canvas grown to contain bounds. A canvas that already contains them is kept exactly,
+// fractional edges and all (a rotated document has them), so content that fits never resizes it.
+QRectF growCanvas(const QRectF &canvas, const QRectF &bounds, qreal dpr)
+{
+    constexpr qreal noise = 1e-6;
+    if (canvas.adjusted(-noise, -noise, noise, noise).contains(bounds)) {
+        return canvas;
+    }
+    return snapOutward(canvas.united(bounds), dpr);
+}
+
 AnnotationDocument::AnnotationDocument(QObject *parent)
     : QObject(parent)
     , d(std::make_unique<AnnotationDocumentPrivate>(this))
@@ -291,8 +302,8 @@ std::optional<CanvasState> AnnotationDocumentPrivate::grownCanvasForItem(const H
     // The canvas rect lives in transformed (rendered) coordinates; layers do not. The canvas
     // shown may already be grown by the session this item comes from (D34), so the result is
     // judged against the committed canvas, which is what the recorded edit has to grow.
-    const auto grownRect = snapOutward(canvasRect.united(transform.mapRect(item.renderRect())), imageDpr);
     const auto &committed = history.canvasState();
+    const auto grownRect = growCanvas(committed.rect, transform.mapRect(item.renderRect()), imageDpr);
     if (grownRect == committed.rect) {
         return std::nullopt;
     }
@@ -534,6 +545,8 @@ void AnnotationDocument::clearAnnotations()
     d->transformActive = false;
     d->placementActive = false;
     d->moveActive = false;
+    // A session's shown growth was never recorded; the cleared history starts from what was.
+    d->restoreCommittedCanvas();
     d->history.clearLists();
     // The canvas keeps its orientation; undoing a later rotation has to come back to it.
     d->historyBaseTransform = d->transform;
@@ -929,8 +942,9 @@ bool AnnotationDocumentPrivate::growCanvasToPreview()
     if (bounds.isEmpty()) {
         return false;
     }
-    // Only what is shown grows: the committed canvas changes when the session is recorded.
-    const auto grown = snapOutward(canvasRect.united(bounds), imageDpr);
+    // Only what is shown grows, and always from the committed canvas: a preview dragged back
+    // inside shrinks again, so the canvas shown is what Enter would record.
+    const auto grown = growCanvas(history.canvasState().rect, bounds, imageDpr);
     if (grown == canvasRect) {
         return true;
     }
@@ -972,9 +986,12 @@ bool AnnotationDocument::scaleLayerToCanvas(LayerId id)
     if (!d->placementActive || !pending || pending->id != id || !d->tempItem) {
         return false;
     }
-    // The canvas in layer coordinates, so a rotated or mirrored document is fitted as shown.
-    const auto canvas = d->invertedTransform.mapRect(d->canvasRect);
-    const auto bounds = Traits::geometryPathBounds(d->tempItem->traits());
+    // Fitted to the committed canvas, so a fit shown earlier is taken back, and in rendered
+    // coordinates, so a rotated document is fitted to the canvas as shown rather than to its
+    // bounds in layer coordinates.
+    d->restoreCommittedCanvas();
+    const auto canvas = d->history.canvasState().rect;
+    const auto bounds = d->transform.mapRect(Traits::geometryPathBounds(d->tempItem->traits()));
     if (bounds.isEmpty() || canvas.isEmpty()) {
         return false;
     }
@@ -985,8 +1002,11 @@ bool AnnotationDocument::scaleLayerToCanvas(LayerId id)
     const QSizeF size = bounds.size() * factor;
     const QPointF topLeft{std::clamp(bounds.left(), canvas.left(), std::max(canvas.left(), canvas.right() - size.width())),
                           std::clamp(bounds.top(), canvas.top(), std::max(canvas.top(), canvas.bottom() - size.height()))};
-    const auto fitted =
+    const auto rendered =
         QTransform::fromTranslate(-bounds.left(), -bounds.top()) * QTransform::fromScale(factor, factor) * QTransform::fromTranslate(topLeft.x(), topLeft.y());
+    // The same fit expressed in layer coordinates: into the rendered space, fit, and back.
+    const auto toRendered = d->transform.toTransform();
+    const auto fitted = toRendered * rendered * toRendered.inverted();
     if (!fitted.isIdentity()) {
         d->selectedItemWrapper->d->applyPreview(fitted, QMatrix4x4(fitted));
     }
@@ -2501,7 +2521,7 @@ static bool commitTemporaryItems(AnnotationDocumentPrivate *d)
     HistoryTransaction transaction;
     transaction.selectionBefore = selection;
     transaction.selectionAfter = selection;
-    QRectF grown = d->canvasRect;
+    QRectF grown = d->history.canvasState().rect;
     for (auto it = temps.cbegin(); it != temps.cend(); ++it) {
         d->setRepaintRegion((*it)->renderRect());
         const auto before = store.find(it.key());
@@ -2524,7 +2544,7 @@ static bool commitTemporaryItems(AnnotationDocumentPrivate *d)
     if (transaction.deltas.isEmpty()) {
         return false;
     }
-    const auto grownRect = snapOutward(grown, d->imageDpr);
+    const auto grownRect = growCanvas(d->history.canvasState().rect, grown, d->imageDpr);
     const auto &committed = d->history.canvasState();
     if (grownRect != committed.rect) {
         transaction.deltas.append(ResizeCanvas{committed, {grownRect, committed.background, committed.dpr}});
