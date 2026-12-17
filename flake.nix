@@ -14,7 +14,17 @@
       packages.${system}.default = pkgs.stdenv.mkDerivation {
         pname = "kollage";
         version = "0.6.2-${self.shortRev or self.dirtyShortRev or "unknown"}";
-        src = self;
+        # `path:` inputs copy the whole working tree; leave out local build, package and
+        # Nix outputs so a stale build/CMakeCache.txt cannot break the configure step.
+        src = pkgs.lib.cleanSourceWith {
+          src = pkgs.lib.cleanSource self;
+          filter =
+            path: _type:
+            let
+              top = builtins.head (pkgs.lib.splitString "/" (pkgs.lib.removePrefix "${toString self}/" (toString path)));
+            in
+            !(pkgs.lib.hasPrefix "build" top || pkgs.lib.hasPrefix "result" top || top == "dist" || top == "pkg");
+        };
 
         nativeBuildInputs = [
           pkgs.cmake
