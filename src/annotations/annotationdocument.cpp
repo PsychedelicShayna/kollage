@@ -365,6 +365,11 @@ bool AnnotationDocument::setBaseImage(const QImage &image)
     d->applyCanvas(std::move(*prepared), QMatrix4x4{});
     d->history.setCanvasState(d->canvasState());
     d->insertBaseLayer(image, rect);
+    d->baseText.clear();
+    const auto keys = image.textKeys();
+    for (const auto &key : keys) {
+        d->baseText.append({key, image.text(key)});
+    }
     Q_EMIT layersReset();
     if (sessionChanged) {
         Q_EMIT transformActiveChanged();
@@ -548,7 +553,12 @@ void AnnotationDocument::clear()
     Q_EMIT layersAboutToReset();
     d->history.clearLists();
     d->baseId = 0;
+    d->baseText.clear();
     d->resetCanvas();
+    // An empty document has no image whose pixel ratio it could inherit.
+    if (std::exchange(d->imageDpr, 1) != 1) {
+        Q_EMIT imageDprChanged();
+    }
     d->history.setCanvasState(d->canvasState());
     Q_EMIT layersReset();
 }
@@ -617,6 +627,18 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         }
     }
 
+    // An effect tile is cut from the rendered backdrop, in rendered orientation. Drawing it back
+    // through the inverse of the render transform puts every backdrop pixel where it came from,
+    // whether the caller paints rendered (the canvas) or untransformed (a bake) coordinates.
+    const auto drawEffectTile = [this, painter](const QImage &image, const QRectF &rect, bool smooth) {
+        painter->save();
+        painter->setClipRect(rect, Qt::IntersectClip);
+        painter->setTransform(renderTransform.inverted().toTransform(), true);
+        painter->setRenderHint(QPainter::SmoothPixmapTransform, smooth);
+        painter->drawImage(renderTransform.mapRect(rect), image);
+        painter->restore();
+    };
+
     for (qsizetype index = startLayer; index < endLayer; ++index) {
         const auto rendered = renderedLayer(layers[index]);
         if (!rendered || layers[index]->hidden || !rendered->visibleTraits()) {
@@ -679,8 +701,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
                     renderTransform.mapRect(rect),
                     imageDpr,
                     effectKey);
-                painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
-                painter->drawImage(rect, image);
+                drawEffectTile(image, rect, true);
                 break;
             }
             case Traits::Fill::Pixelate: {
@@ -693,8 +714,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
                     renderTransform.mapRect(rect),
                     imageDpr,
                     effectKey);
-                painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
-                painter->drawImage(rect, image);
+                drawEffectTile(image, rect, false);
                 break;
             }
             default:
@@ -756,6 +776,9 @@ QImage AnnotationDocument::renderToImage() const
         d->paintImageView(&painter, annotationsImage());
     }
     painter.end();
+    for (const auto &[key, value] : std::as_const(d->baseText)) {
+        image.setText(key, value);
+    }
     return image;
 }
 
@@ -1133,7 +1156,8 @@ bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requested
     case PaintPlan::Layer: {
         result = history.finishPendingLayer(canvas, selectionAfter);
         if (!result.undoListChanged) {
-            return false;
+            // Nothing recordable (an invalid item): drop it instead of stranding the pending slot.
+            return fail();
         }
         break;
     }
@@ -1819,7 +1843,10 @@ void AnnotationDocument::finishItem()
     const auto selectionAfter = plan.kind == AnnotationDocumentPrivate::PaintPlan::Layer //
         ? std::optional{SelectionState{{pending->id}, pending->id, false}}
         : std::nullopt;
-    d->finishPendingWithPlan(plan, std::nullopt, selectionAfter);
+    if (!d->finishPendingWithPlan(plan, std::nullopt, selectionAfter) && isSelected) {
+        // The wrapper was cleared for the gesture; tell its observers what is selected now.
+        d->setSelection(d->selectionState(), false, true);
+    }
 }
 
 void AnnotationDocument::selectItem(const QRectF &rect)
