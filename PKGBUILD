@@ -10,7 +10,8 @@ pkgdesc='Kollage Qt Quick image annotation library (local committed fork)'
 arch=('x86_64')
 url='https://github.com/PsychedelicShayna/kollage'
 license=('LGPL-2.1-or-later')
-depends=('gcc-libs' 'glibc' 'highway' 'kconfig' 'qt6-base' 'qt6-declarative')
+# kirigami: the installed org.kollage QML module imports org.kde.kirigami at runtime.
+depends=('gcc-libs' 'glibc' 'highway' 'kconfig' 'kirigami' 'qt6-base' 'qt6-declarative')
 makedepends=('cmake' 'ninja' 'extra-cmake-modules' 'git')
 # Deliberately coinstallable with the system kquickimageeditor: this fork renames the
 # library, target and QML module so both can live on the same machine.
