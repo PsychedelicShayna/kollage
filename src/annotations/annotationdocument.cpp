@@ -17,6 +17,7 @@
 #include <QScreen>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <source_location>
 
@@ -1309,6 +1310,75 @@ QImage AnnotationDocumentPrivate::bakeRange(qsizetype first, qsizetype end, cons
     return pixels;
 }
 
+void AnnotationDocumentPrivate::matchDirectComposition(QImage &pixels, qsizetype first, qsizetype end, const QRectF &bounds) const
+{
+    // A shape is composited in several passes (shadow, fill, stroke), each rounded to 8 bits. The
+    // flattened layer composites once, so at antialiased edges it can land a level away from what
+    // the separate layers showed. Comparing both over the pixels currently below the span recovers
+    // those levels. The raster's alpha is never changed, so it stays transparent wherever it was
+    // and covers exactly as much as before; a pixel that would need more than a level, a different
+    // alpha or an invalid premultiplied value is left as baked.
+    const auto placement = renderTransform.toTransform();
+    const auto onPixelGrid = [this](qreal value) {
+        return std::abs(value * imageDpr - std::round(value * imageDpr)) < 1e-6;
+    };
+    if (placement.type() > QTransform::TxTranslate || !onPixelGrid(placement.dx()) || !onPixelGrid(placement.dy())) {
+        return;
+    }
+    // A highlighter above the span seeds its footprint with the canvas before any layer is painted,
+    // so where one overlaps, the pixels under the span are not the ones compared here.
+    const auto &layers = history.layerStore().layers();
+    for (auto index = end; index < layers.size(); ++index) {
+        if (!layers[index]->hidden && std::get<Traits::Highlight::Opt>(layers[index]->traits()) && layers[index]->renderRect().intersects(bounds)) {
+            return;
+        }
+    }
+    // The pixels under the span, which then receive the flattened layer; a copy receives the
+    // separate layers.
+    auto grouped = bakeRange(0, first, bounds);
+    if (grouped.isNull() || grouped.size() != pixels.size()) {
+        return;
+    }
+    auto direct = grouped.copy();
+    if (direct.isNull()) {
+        return;
+    }
+    QPainter painter(&direct);
+    painter.translate(-bounds.topLeft());
+    paintAnnotations(&painter, bounds.toAlignedRect(), end, first);
+    painter.end();
+    painter.begin(&grouped);
+    painter.drawImage(QPointF{0, 0}, pixels);
+    painter.end();
+
+    // All three come from defaultImage(): premultiplied RGBA, one byte per channel in that order.
+    for (int y = 0; y < pixels.height(); ++y) {
+        const uchar *directRow = direct.constScanLine(y);
+        const uchar *groupedRow = grouped.constScanLine(y);
+        uchar *row = nullptr;
+        for (int x = 0; x < pixels.width() * 4; x += 4) {
+            if (std::memcmp(directRow + x, groupedRow + x, 4) == 0 || directRow[x + 3] != groupedRow[x + 3]) {
+                continue;
+            }
+            if (!row) {
+                row = pixels.scanLine(y);
+            }
+            int corrected[3];
+            bool representable = true;
+            for (int channel = 0; channel < 3 && representable; ++channel) {
+                const int delta = directRow[x + channel] - groupedRow[x + channel];
+                corrected[channel] = row[x + channel] + delta;
+                representable = std::abs(delta) <= 1 && corrected[channel] >= 0 && corrected[channel] <= row[x + 3];
+            }
+            if (representable) {
+                for (int channel = 0; channel < 3; ++channel) {
+                    row[x + channel] = uchar(corrected[channel]);
+                }
+            }
+        }
+    }
+}
+
 void AnnotationDocumentPrivate::makeRaster(LayerRecord &layer, const QRectF &bounds, const QImage &pixels)
 {
     layer.kind = LayerKind::Raster;
@@ -2384,10 +2454,11 @@ LayerId AnnotationDocument::mergeSelectedItems()
     const auto firstIndex = indices.front();
     const auto lastIndex = indices.back();
     bounds = snapOutward(bounds, d->imageDpr);
-    const auto pixels = d->bakeRange(firstIndex, lastIndex + 1, bounds);
+    auto pixels = d->bakeRange(firstIndex, lastIndex + 1, bounds);
     if (pixels.isNull()) {
         return {};
     }
+    d->matchDirectComposition(pixels, firstIndex, lastIndex + 1, bounds);
 
     // Merging burns the upper layers into the lowest selected one, so that layer keeps its
     // identity and its locks instead of being replaced by an anonymous new layer.

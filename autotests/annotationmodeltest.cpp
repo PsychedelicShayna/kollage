@@ -36,6 +36,8 @@ private Q_SLOTS:
     void canvasGrowthIsAtomicAndPixelAligned();
     void multiSelectionIsAtomicAndRestored();
     void contiguousMergeIsPixelExactAndUndoable();
+    void joinPreservesAntialiasedEdges_data();
+    void joinPreservesAntialiasedEdges();
     void screenshotLayerShipsLocked();
     void pushingLayersGrowsCanvas();
     void reselectingAnObjectExposesItsProperties();
@@ -629,6 +631,84 @@ void AnnotationModelTest::contiguousMergeIsPixelExactAndUndoable()
     QVERIFY(nonContiguous.canMergeSelection());
     nonContiguous.undo();
     QVERIFY(!nonContiguous.canMergeSelection());
+}
+
+void AnnotationModelTest::joinPreservesAntialiasedEdges_data()
+{
+    QTest::addColumn<QColor>("baseColor");
+    QTest::newRow("white") << QColor(Qt::white);
+    QTest::newRow("red") << QColor(Qt::red);
+    QTest::newRow("transparent") << QColor(Qt::transparent);
+}
+
+void AnnotationModelTest::joinPreservesAntialiasedEdges()
+{
+    QFETCH(QColor, baseColor);
+    AnnotationDocument document;
+    QImage base(800, 500, QImage::Format_ARGB32_Premultiplied);
+    base.fill(baseColor);
+    QVERIFY(document.setBaseImage(base));
+    const auto baseId = document.layerModel()->index(0).data(LayerModel::LayerIdRole).toULongLong();
+    auto *tool = document.tool();
+    const auto draw = [&](AnnotationTool::Tool type, QPointF from, QPointF to) {
+        tool->setType(type);
+        tool->setFillColor(Qt::red);
+        tool->setStrokeColor(Qt::black);
+        tool->setStrokeWidth(2);
+        tool->setShadow(true);
+        document.beginItem(from);
+        document.continueItem(to);
+        document.finishItem();
+        return document.selectedLayerId();
+    };
+    const auto rectangle = draw(AnnotationTool::RectangleTool, {88, 92}, {251, 227});
+    const auto diamond = draw(AnnotationTool::DiamondTool, {422, 149}, {592, 299});
+    // A highlighter elsewhere above both shapes must not stop the join from matching.
+    document.setStrokesAsLayers(true);
+    tool->setType(AnnotationTool::HighlighterTool);
+    document.beginItem({100, 420});
+    document.continueItem({700, 420});
+    document.finishItem();
+    document.deselectItem();
+    document.setLayerHidden(baseId, true);
+    const auto coverage = document.annotationsImage().convertToFormat(QImage::Format_Alpha8);
+    document.setLayerHidden(baseId, false);
+    document.selectLayer(rectangle);
+    document.toggleLayerSelection(diamond);
+    const auto rgba = [&] {
+        return document.renderToImage().convertToFormat(QImage::Format_RGBA8888);
+    };
+    const auto before = rgba();
+    QCOMPARE(before.pixelColor(507, 224), QColor(Qt::red));
+    const auto merged = document.mergeSelectedItems();
+    QVERIFY(merged);
+    QCOMPARE(document.layerCount(), 3);
+    QCOMPARE(document.layerModel()->data(document.layerModel()->index(1), LayerModel::LayerIdRole).toULongLong(), merged);
+    QCOMPARE(document.layerModel()->index(1).data(LayerModel::KindRole).toInt(), int(LayerKind::Raster));
+    QCOMPARE(rgba(), before);
+    document.undo();
+    QCOMPARE(document.layerCount(), 4);
+    QCOMPARE(rgba(), before);
+    document.redo();
+    QCOMPARE(rgba(), before);
+
+    // Neither the space between the shapes nor the partially covered edges may absorb the base.
+    document.setLayerHidden(baseId, true);
+    QCOMPARE(document.annotationsImage().convertToFormat(QImage::Format_Alpha8), coverage);
+    QCOMPARE(rgba().pixelColor(350, 200).alpha(), 0);
+    document.selectLayer(merged);
+    tool->setType(AnnotationTool::EraserTool);
+    tool->setStrokeWidth(10);
+    document.beginItem({490, 224});
+    document.continueItem({520, 224});
+    document.finishItem();
+    QCOMPARE(rgba().pixelColor(507, 224).alpha(), 0);
+    document.undo();
+    QCOMPARE(rgba().pixelColor(507, 224), QColor(Qt::red));
+    // A new canvas colour shows through the gaps: no copy of the old base sits in the raster.
+    document.setCanvasBackground(Qt::green);
+    QCOMPARE(rgba().pixelColor(350, 200), QColor(Qt::green));
+    QCOMPARE(rgba().pixelColor(300, 260), QColor(Qt::green));
 }
 
 void AnnotationModelTest::layerModelTracksSelectionAndReorder()
