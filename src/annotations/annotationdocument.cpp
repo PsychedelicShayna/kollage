@@ -1322,7 +1322,8 @@ void AnnotationDocumentPrivate::matchDirectComposition(QImage &pixels, qsizetype
     const auto onPixelGrid = [this](qreal value) {
         return std::abs(value * imageDpr - std::round(value * imageDpr)) < 1e-6;
     };
-    if (placement.type() > QTransform::TxTranslate || !onPixelGrid(placement.dx()) || !onPixelGrid(placement.dy())) {
+    // With nothing below the span, the flattened layer was baked onto exactly what it lands on.
+    if (first <= 0 || placement.type() > QTransform::TxTranslate || !onPixelGrid(placement.dx()) || !onPixelGrid(placement.dy())) {
         return;
     }
     // A highlighter above the span seeds its footprint with the canvas before any layer is painted,
