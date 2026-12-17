@@ -365,11 +365,6 @@ bool AnnotationDocument::setBaseImage(const QImage &image)
     d->applyCanvas(std::move(*prepared), QMatrix4x4{});
     d->history.setCanvasState(d->canvasState());
     d->insertBaseLayer(image, rect);
-    d->baseText.clear();
-    const auto keys = image.textKeys();
-    for (const auto &key : keys) {
-        d->baseText.append({key, image.text(key)});
-    }
     Q_EMIT layersReset();
     if (sessionChanged) {
         Q_EMIT transformActiveChanged();
@@ -553,7 +548,6 @@ void AnnotationDocument::clear()
     Q_EMIT layersAboutToReset();
     d->history.clearLists();
     d->baseId = 0;
-    d->baseText.clear();
     d->resetCanvas();
     // An empty document has no image whose pixel ratio it could inherit.
     if (std::exchange(d->imageDpr, 1) != 1) {
@@ -776,9 +770,6 @@ QImage AnnotationDocument::renderToImage() const
         d->paintImageView(&painter, annotationsImage());
     }
     painter.end();
-    for (const auto &[key, value] : std::as_const(d->baseText)) {
-        image.setText(key, value);
-    }
     return image;
 }
 

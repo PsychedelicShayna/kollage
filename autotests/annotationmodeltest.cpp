@@ -67,8 +67,8 @@ private Q_SLOTS:
     void canvasGrowthKeepsStrokesAndShadows();
     void clearingKeepsOrDropsTheBase();
     void embeddingSkipsHiddenLayers();
-    void exportsKeepCaptureMetadata();
     void pendingLayersAreCountedAtOnce();
+    void toolSwitchMidStrokeKeepsThePaintPolicy();
     void failedBakesDoNotStrandPaint();
     void highlighterBakeIsNotAStaleCopy();
     void effectsFollowDocumentTransforms();
@@ -1882,31 +1882,6 @@ void AnnotationModelTest::embeddingSkipsHiddenLayers()
     QCOMPARE(document.renderToImage().pixelColor(10, 6), QColor(Qt::red));
 }
 
-void AnnotationModelTest::exportsKeepCaptureMetadata()
-{
-    AnnotationDocument document;
-    auto base = filledImage({20, 20}, Qt::white);
-    base.setText(QStringLiteral("windowTitle"), QStringLiteral("Terminal"));
-    base.setText(QStringLiteral("subGeometryList"), QStringLiteral("geometry"));
-    document.setBaseImage(base);
-    drawRectangle(document, {4, 4, 8, 8}, Qt::red);
-    auto rendered = document.renderToImage();
-    QCOMPARE(rendered.text(QStringLiteral("windowTitle")), QStringLiteral("Terminal"));
-    QCOMPARE(rendered.text(QStringLiteral("subGeometryList")), QStringLiteral("geometry"));
-
-    // A render taken during a transform, or after the canvas grew, still carries it.
-    QMatrix4x4 right;
-    right.translate(30, 0);
-    document.applySelectionTransform(right);
-    QCOMPARE(document.renderToImage().text(QStringLiteral("windowTitle")), QStringLiteral("Terminal"));
-    QVERIFY(document.commitSelectionTransform());
-    QCOMPARE(document.renderToImage().text(QStringLiteral("windowTitle")), QStringLiteral("Terminal"));
-
-    // A replacement image brings its own metadata, or none.
-    QVERIFY(document.setBaseImage(filledImage({20, 20}, Qt::white)));
-    QVERIFY(document.renderToImage().text(QStringLiteral("windowTitle")).isEmpty());
-}
-
 void AnnotationModelTest::pendingLayersAreCountedAtOnce()
 {
     AnnotationDocument document;
@@ -1926,6 +1901,32 @@ void AnnotationModelTest::pendingLayersAreCountedAtOnce()
     document.finishItem();
     QCOMPARE(document.layerCount(), baseCount + 1);
     QCOMPARE(layerCount.count(), 3);
+}
+
+void AnnotationModelTest::toolSwitchMidStrokeKeepsThePaintPolicy()
+{
+    // Switching from Pencil to Rectangle (by shortcut) before the release arrives finishes the
+    // stroke as paint, the way it began, not as an editable pencil object.
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({32, 32}, Qt::white));
+    const auto layers = document.layerCount();
+    const auto depth = document.undoStackDepth();
+    document.tool()->setType(AnnotationTool::FreehandTool);
+    document.tool()->setStrokeColor(Qt::red);
+    document.tool()->setStrokeWidth(4);
+    document.beginItem({4, 10});
+    for (int i = 0; i < 12; ++i) {
+        document.continueItem({28, 10});
+    }
+    document.tool()->setType(AnnotationTool::RectangleTool);
+    document.finishItem();
+    QCOMPARE(document.layerCount(), layers + 1);
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    QCOMPARE(document.layerModel()->index(0).data(LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
+    QCOMPARE(document.renderToImage().pixelColor(14, 10), QColor(Qt::red));
+    document.undo();
+    QCOMPARE(document.layerCount(), layers);
+    QCOMPARE(document.renderToImage().pixelColor(14, 10), QColor(Qt::white));
 }
 
 void AnnotationModelTest::failedBakesDoNotStrandPaint()

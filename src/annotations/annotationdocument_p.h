@@ -101,9 +101,6 @@ public:
     int reportedLayerCount = 0;
     // The layer the screenshot or opened image arrived in, whatever its stack position.
     LayerId baseId = 0;
-    // Text metadata of the image the document was opened from (window title, screen geometry).
-    // Exports carry it, so a filename template or a mixed-DPI rescale still sees it.
-    QList<std::pair<QString, QString>> baseText;
     // Changes whenever anything an effect could sample underneath it changes. Geometry-only edits
     // of the gesture in progress keep it, so a blur being dragged out reuses its blurred backdrop.
     quint64 backdropRevision = 1;
