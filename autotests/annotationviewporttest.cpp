@@ -386,11 +386,11 @@ void AnnotationViewportTest::altWheelCyclesOverlapsOnEitherAxis()
     QCOMPARE(document.selectedLayerId(), top);
     QCOMPARE(view.viewport.overlapCycleCurrent(), 1);
 
-    wheel({-120, 0}, Qt::NoModifier);
+    QVERIFY(!wheel({-120, 0}, Qt::NoModifier));
     QCOMPARE(document.selectedLayerId(), top);
-    wheel({0, -120}, Qt::ControlModifier);
+    QVERIFY(!wheel({0, -120}, Qt::ControlModifier));
     QCOMPARE(document.selectedLayerId(), top);
-    wheel({});
+    QVERIFY(!wheel({}));
     QCOMPARE(document.selectedLayerId(), top);
 }
 
