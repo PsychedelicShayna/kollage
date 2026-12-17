@@ -21,6 +21,11 @@ public:
     AnnotationTool::Options options;
     HistoryItem::const_weak_ptr selectedItem;
     QMatrix4x4 transform;
+    // reset() clears the wrapper without notifying, leaving the notification to whoever puts
+    // the next selection in place. That caller is setSelectedItem(), which must not skip it
+    // just because the item pointer is unchanged: deselecting reaches it with both the old
+    // and the new item null, and the wrapper's properties still went from set to empty.
+    bool pendingNotification = false;
 
     SelectedItemWrapperPrivate(SelectedItemWrapper *q, AnnotationDocument *document)
         : q(q)
@@ -110,6 +115,18 @@ public:
     void setTransform(const QMatrix4x4 &newTransform);
 
     HistoryItem::shared_ptr popCurrentItem();
+    // Settle a layer left pending by an unfinished gesture, which History requires before it
+    // will accept any other transaction. An item the user never gave content (an empty text
+    // box, a zero-size rectangle) is scaffolding and is discarded; a valid one is a real
+    // gesture, so it is left alone and the caller's action is refused rather than committing
+    // the gesture early or throwing it away. Returns whether the pending slot is free.
+    bool discardPendingScaffolding();
+    // Record the pending layer as its own transaction. Only for closing out a gesture that
+    // was abandoned without a release, such as when the next gesture starts on top of it.
+    bool finishPendingLayer();
+    // Every lock change goes through here so the observers that depend on locks, including
+    // merge availability, are told in one place.
+    void notifyLayerLocksChanged();
 
     // The first item with a mouse path intersecting the specified rectangle.
     // The rectangle is meant to be used as a way to make selecting an item more forgiving

@@ -55,7 +55,10 @@ public:
     bool isModified() const;
 
 private:
-    bool apply(const HistoryDelta &delta, bool forward);
+    // Apply the whole delta list, rolling back on the first failure so a transaction is never
+    // left half applied.
+    bool applyAll(QList<HistoryDelta> &deltas, bool forward);
+    bool apply(HistoryDelta &delta, bool forward);
     void dropRedo();
 
     LayerStore m_layers;

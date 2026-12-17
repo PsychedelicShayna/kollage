@@ -350,9 +350,12 @@ class KOLLAGE_EXPORT SelectedItemWrapper : public QObject
     QML_ELEMENT
     QML_UNCREATABLE("Created by AnnotationDocument")
 
-    Q_PROPERTY(bool hasSelection READ hasSelection CONSTANT)
-    Q_PROPERTY(bool image READ isImage CONSTANT)
-    Q_PROPERTY(AnnotationTool::Options options READ options CONSTANT)
+    // These three describe whatever item is currently wrapped, so they change with it. They
+    // are not CONSTANT: the wrapper object itself is never replaced, so a binding against a
+    // constant property would keep reporting the first selection the document ever had.
+    Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectedItemChanged)
+    Q_PROPERTY(bool image READ isImage NOTIFY selectedItemChanged)
+    Q_PROPERTY(AnnotationTool::Options options READ options NOTIFY selectedItemChanged)
     Q_PROPERTY(int strokeWidth READ strokeWidth WRITE setStrokeWidth NOTIFY strokeWidthChanged)
     Q_PROPERTY(QColor strokeColor READ strokeColor WRITE setStrokeColor NOTIFY strokeColorChanged)
     Q_PROPERTY(QColor fillColor READ fillColor WRITE setFillColor NOTIFY fillColorChanged)
@@ -431,6 +434,9 @@ Q_SIGNALS:
     void geometryPathChanged();
     void mousePathChanged();
     void transformChanged();
+    // The wrapped item changed, including to or from no item at all. Declared last so that
+    // adding it leaves the existing signal indices, and therefore the library's ABI, alone.
+    void selectedItemChanged();
 
 private:
     friend class AnnotationDocument;

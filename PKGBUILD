@@ -4,7 +4,7 @@
 # and installed locally, so the version is derived from the committed git state.
 
 pkgname=kollage-local
-pkgver=0.6.2.r183.g2781c816165a
+pkgver=0.6.2.r189.g728c7a1bb1f3
 pkgrel=1
 pkgdesc='Kollage Qt Quick image annotation library (local committed fork)'
 arch=('x86_64')

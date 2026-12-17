@@ -6,6 +6,20 @@
 #include "history.h"
 
 #include <QDebug>
+#include <algorithm>
+
+namespace
+{
+// Auto-join is the one transaction that is allowed to run while a layer is pending: it exists
+// precisely to consume that pending stroke, and it removes it as part of applying itself.
+bool finalizesPendingLayer(const HistoryTransaction &transaction, LayerId pendingId)
+{
+    return std::any_of(transaction.deltas.cbegin(), transaction.deltas.cend(), [pendingId](const HistoryDelta &delta) {
+        const auto *autoJoin = std::get_if<AutoJoinLayer>(&delta);
+        return autoJoin && autoJoin->strokeId == pendingId;
+    });
+}
+}
 
 qsizetype History::undoDepth() const
 {
@@ -181,17 +195,17 @@ History::ListsChangedResult History::commit(HistoryTransaction transaction)
     if (transaction.deltas.empty() && !transaction.item) {
         return {};
     }
+    // A pending layer is a gesture that has not been recorded yet, and both undo() and redo()
+    // refuse to run while one exists. Recording anything on top of it would therefore produce
+    // a transaction the user can never undo past, so every generic transaction is refused
+    // until the caller settles the gesture: only auto-join, which consumes that exact pending
+    // stroke, is allowed through.
+    if (m_pendingItem && !finalizesPendingLayer(transaction, m_pendingItem->id)) {
+        return {};
+    }
     const bool redoChanged = m_cursor < m_transactions.size();
-    qsizetype appliedCount = 0;
-    for (const auto &delta : transaction.deltas) {
-        if (!apply(delta, true)) {
-            while (appliedCount > 0) {
-                --appliedCount;
-                apply(transaction.deltas[appliedCount], false);
-            }
-            return {};
-        }
-        ++appliedCount;
+    if (!applyAll(transaction.deltas, true)) {
+        return {};
     }
     if (transaction.selectionAfter) {
         m_selection = *transaction.selectionAfter;
@@ -219,7 +233,7 @@ History::ItemReplacedResult History::pop()
     }
     const bool redoChanged = m_cursor < m_transactions.size();
     auto transaction = m_transactions.takeAt(m_cursor - 1);
-    for (auto it = transaction.deltas.crbegin(); it != transaction.deltas.crend(); ++it) {
+    for (auto it = transaction.deltas.rbegin(); it != transaction.deltas.rend(); ++it) {
         apply(*it, false);
     }
     --m_cursor;
@@ -238,11 +252,9 @@ bool History::undo()
     if (m_cursor == 0) {
         return false;
     }
-    const auto &transaction = m_transactions[m_cursor - 1];
-    for (auto it = transaction.deltas.crbegin(); it != transaction.deltas.crend(); ++it) {
-        if (!apply(*it, false)) {
-            return false;
-        }
+    auto &transaction = m_transactions[m_cursor - 1];
+    if (!applyAll(transaction.deltas, false)) {
+        return false;
     }
     if (transaction.selectionBefore) {
         m_selection = *transaction.selectionBefore;
@@ -259,11 +271,9 @@ bool History::redo()
     if (m_cursor >= m_transactions.size()) {
         return false;
     }
-    const auto &transaction = m_transactions[m_cursor];
-    for (const auto &delta : transaction.deltas) {
-        if (!apply(delta, true)) {
-            return false;
-        }
+    auto &transaction = m_transactions[m_cursor];
+    if (!applyAll(transaction.deltas, true)) {
+        return false;
     }
     if (transaction.selectionAfter) {
         m_selection = *transaction.selectionAfter;
@@ -301,18 +311,43 @@ bool History::isModified() const
     return !m_cleanCursor || *m_cleanCursor != m_cursor;
 }
 
-bool History::apply(const HistoryDelta &delta, bool forward)
+bool History::applyAll(QList<HistoryDelta> &deltas, bool forward)
+{
+    // A transaction is one user action, so it either lands whole or not at all: a delta that
+    // fails part way through rolls its predecessors back rather than leaving the store holding
+    // half of it while the cursor claims the whole thing was applied.
+    const auto count = deltas.size();
+    const auto at = [&deltas, count, forward](qsizetype step) -> HistoryDelta & {
+        return deltas[forward ? step : count - 1 - step];
+    };
+    for (qsizetype step = 0; step < count; ++step) {
+        if (apply(at(step), forward)) {
+            continue;
+        }
+        for (qsizetype undone = step; undone > 0; --undone) {
+            apply(at(undone - 1), !forward);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool History::apply(HistoryDelta &delta, bool forward)
 {
     return std::visit(
-        [this, forward](const auto &change) -> bool {
+        [this, forward](auto &change) -> bool {
             using T = std::decay_t<decltype(change)>;
             if constexpr (std::is_same_v<T, InsertLayer>) {
                 if (forward) {
                     return m_layers.insert(change.index, std::make_shared<LayerRecord>(change.after));
                 }
+                // Locks and visibility belong to the layer rather than to the snapshot that
+                // created it, so they travel with the record while it is out of the store.
+                m_layers.captureState(change.after);
                 return bool(m_layers.remove(change.after.id));
             } else if constexpr (std::is_same_v<T, RemoveLayer>) {
                 if (forward) {
+                    m_layers.captureState(change.before);
                     return bool(m_layers.remove(change.before.id));
                 }
                 return m_layers.insert(change.index, std::make_shared<LayerRecord>(change.before));

@@ -47,6 +47,7 @@ private Q_SLOTS:
     void autoJoinSettingControlsRasterLayerPolicy();
     void selectionChangeCommitsWrapperEdits();
     void autoJoinDefaultsOff();
+    void flattenedHighlightersKeepTheBackdropBelowThem();
 };
 
 static LayerRecord::shared_ptr layer(const QRectF &rect, const QColor &color = Qt::red)
@@ -1079,6 +1080,71 @@ void AnnotationModelTest::canvasGrowthIsAtomicAndPixelAligned()
     QCOMPARE(document.renderToImage().size(), QSize(34, 34));
     document.undo();
     QCOMPARE(document.canvasRect(), QRectF(-2, -2, 12, 12));
+}
+
+static int nearBlackPixels(const QImage &image)
+{
+    int count = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const auto pixel = image.pixelColor(x, y);
+            count += pixel.red() < 64 && pixel.green() < 64 && pixel.blue() < 64;
+        }
+    }
+    return count;
+}
+
+void AnnotationModelTest::flattenedHighlightersKeepTheBackdropBelowThem()
+{
+    // A highlighter multiplies against whatever is under it, so flattening one has to bake the
+    // layers beneath the stroke. Baking the canvas colour instead turns the stroke into an
+    // opaque box: the canvas is black in Spectacular, and the box then covers the screenshot
+    // and every annotation inside the stroke's bounding rectangle.
+    QImage base(32, 32, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+
+    auto drawHighlight = [](AnnotationDocument &document) {
+        document.tool()->setType(AnnotationTool::HighlighterTool);
+        document.tool()->setStrokeColor(QColor(255, 255, 0));
+        document.tool()->setStrokeWidth(8);
+        document.beginItem({8, 16});
+        document.continueItem({24, 16});
+        document.finishItem();
+    };
+
+    // Auto-join off, the default: the stroke is flattened into a raster layer of its own.
+    AnnotationDocument separate;
+    separate.setBaseImage(base);
+    separate.setCanvasBackground(Qt::black);
+    const auto separateCount = separate.layerCount();
+    drawHighlight(separate);
+    QCOMPARE(separate.layerCount(), separateCount + 1);
+    QCOMPARE(separate.layerModel()->data(separate.layerModel()->index(0), LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
+    auto rendered = separate.renderToImage();
+    // Yellow multiplied over the white screenshot is yellow, and the screenshot covers the
+    // whole canvas, so nothing in the result may be dark.
+    QCOMPARE(rendered.pixelColor(16, 16), QColor(255, 255, 0));
+    QCOMPARE(nearBlackPixels(rendered), 0);
+    separate.undo();
+    QCOMPARE(separate.layerCount(), separateCount);
+    QCOMPARE(separate.renderToImage().pixelColor(16, 16), QColor(Qt::white));
+
+    // Auto-join on: the stroke is burned into the raster target above the screenshot instead
+    // of stacking, and the backdrop it bakes is everything below that target.
+    AnnotationDocument joined;
+    joined.setBaseImage(base);
+    joined.setCanvasBackground(Qt::black);
+    joined.setAutoJoinEnabled(true);
+    const auto target = joined.createRasterLayer();
+    const auto joinedCount = joined.layerCount();
+    drawHighlight(joined);
+    QCOMPARE(joined.layerCount(), joinedCount);
+    QCOMPARE(joined.primaryLayerId(), target);
+    rendered = joined.renderToImage();
+    QCOMPARE(rendered.pixelColor(16, 16), QColor(255, 255, 0));
+    QCOMPARE(nearBlackPixels(rendered), 0);
+    joined.undo();
+    QCOMPARE(joined.renderToImage().pixelColor(16, 16), QColor(Qt::white));
 }
 
 int main(int argc, char **argv)

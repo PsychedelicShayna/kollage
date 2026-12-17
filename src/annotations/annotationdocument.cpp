@@ -450,19 +450,22 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         return visual && std::get<Traits::Highlight::Opt>(rendered->traits()).has_value() && region.intersects(visual->rect.toAlignedRect());
     });
     if (hasHighlighter) {
-        const bool hadClip = painter->hasClipping();
-        const QRegion oldClip = hadClip ? painter->clipRegion() : QRegion{};
-        if (!hadClip || oldClip != region) {
+        // A highlight composition mode multiplies against whatever is already in the buffer,
+        // so the backdrop has to be there before the span is painted. Painting the whole
+        // document puts the layers below into the same buffer itself and only needs the
+        // canvas colour underneath them; painting a span does not, so the backdrop is the
+        // real composite beneath the span. Either image covers the canvas area, so it is
+        // drawn through the inverse of the render transform: that maps canvas pixels back to
+        // the document coordinates the caller's transform expects, whether the caller is
+        // rendering the canvas itself or a small buffer translated to a layer's bounds.
+        const QImage backdrop = startLayer > 0 ? rangeImage(startLayer) : q->canvasBackgroundImage();
+        if (!backdrop.isNull()) {
+            painter->save();
             painter->setClipRegion(region);
-        }
-        const auto oldTransform = painter->transform();
-        painter->setTransform({});
-        paintImageView(painter, q->canvasBackgroundImage());
-        painter->setTransform(oldTransform);
-        if (hadClip) {
-            painter->setClipRegion(oldClip);
-        } else {
-            painter->setClipping(false);
+            painter->setTransform(renderTransform.inverted().toTransform(), true);
+            painter->setRenderHint(QPainter::SmoothPixmapTransform, fmod(imageDpr, 1) != 0);
+            painter->drawImage(QPointF{0, 0}, backdrop);
+            painter->restore();
         }
     }
 
@@ -519,7 +522,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
                     [this, index] {
                         return rangeImage(index);
                     },
-                    rect.translated(-canvasRect.topLeft()),
+                    renderTransform.mapRect(rect),
                     imageDpr);
                 painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
                 painter->drawImage(rect, image);
@@ -532,7 +535,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
                     [this, index] {
                         return rangeImage(index);
                     },
-                    rect.translated(-canvasRect.topLeft()),
+                    renderTransform.mapRect(rect),
                     imageDpr);
                 painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
                 painter->drawImage(rect, image);
@@ -625,6 +628,9 @@ LayerId AnnotationDocument::embedImage(const QImage &image, const QRectF &target
 
     commitSelectionTransform();
     d->selectedItemWrapper->commitChanges();
+    if (!d->discardPendingScaffolding()) {
+        return {};
+    }
 
     HistoryItem::shared_ptr target;
     if (d->selectedIds.size() == 1) {
@@ -725,7 +731,8 @@ QImage AnnotationDocumentPrivate::rangeImage(qsizetype endLayer) const
     auto image = q->canvasBackgroundImage();
     QPainter painter(&image);
     painter.setTransform(renderTransform.toTransform());
-    paintAnnotations(&painter, canvasRect.toAlignedRect(), endLayer);
+    // The region is in untransformed document coordinates; the painter applies the transform.
+    paintAnnotations(&painter, invertedTransform.mapRect(canvasRect).toAlignedRect(), endLayer);
     painter.end();
     return image;
 }
@@ -753,6 +760,36 @@ HistoryItem::shared_ptr AnnotationDocumentPrivate::popCurrentItem()
         Q_EMIT q->modifiedChanged();
     }
     return result.item;
+}
+
+bool AnnotationDocumentPrivate::discardPendingScaffolding()
+{
+    const auto pending = history.pendingItem();
+    if (!pending) {
+        return true;
+    }
+    if (pending->isValid()) {
+        return false;
+    }
+    popCurrentItem();
+    return !history.pendingItem();
+}
+
+bool AnnotationDocumentPrivate::finishPendingLayer()
+{
+    const bool wasModified = history.isModified();
+    const auto result = history.finishPendingLayer();
+    if (!result.undoListChanged) {
+        return false;
+    }
+    Q_EMIT q->undoStackDepthChanged();
+    if (result.redoListChanged) {
+        Q_EMIT q->redoStackDepthChanged();
+    }
+    if (wasModified != history.isModified()) {
+        Q_EMIT q->modifiedChanged();
+    }
+    return true;
 }
 
 HistoryItem::const_shared_ptr AnnotationDocumentPrivate::itemAt(const QRectF &rect) const
@@ -914,6 +951,16 @@ void AnnotationDocument::beginItem(const QPointF &point)
     }
     d->creationInProgress = false;
 
+    // Free the pending slot before anything else. History refuses to begin a second layer
+    // while one is pending and refuses every transaction the decisions below might need, so
+    // an unsettled gesture would leave this one unregistered and hand continueItem() and
+    // finishItem() the previous layer to draw into. A leftover with no content is scaffolding
+    // and is discarded; a valid one is a gesture whose release never arrived, and a new
+    // gesture starting on top of it is as clear an end as a release would have been.
+    if (!d->discardPendingScaffolding()) {
+        d->finishPendingLayer();
+    }
+
     d->autoJoinTargetId = 0;
     const auto toolType = d->tool->type();
     const bool rasterActing =
@@ -962,7 +1009,8 @@ void AnnotationDocument::beginItem(const QPointF &point)
         // into its own raster layer.
     }
 
-    // if the last item was not valid, discard it (for instance a rectangle with 0 size)
+    // The current item can also be an invalid transaction rather than a pending layer: a
+    // rectangle with 0 size that was already recorded. Discard that too.
     if (!isCurrentItemValid()) {
         auto result = d->history.pop();
         if (result.item) {
@@ -1055,8 +1103,16 @@ void AnnotationDocument::beginItem(const QPointF &point)
     Traits::initOptTuple(temp.traits());
 
     auto newItem = std::make_shared<HistoryItem>(std::move(temp));
+    // The layer model counts pending layers, so the row appears here rather than at commit.
+    Q_EMIT layersAboutToReset();
+    const auto begun = d->history.beginLayer(newItem);
+    Q_EMIT layersReset();
+    if (!begun) {
+        // Nothing was registered. Arming the gesture anyway would point continueItem() and
+        // finishItem() at whatever layer is pending, and select an item that does not exist.
+        return;
+    }
     d->setRepaintRegion(newItem->renderRect());
-    d->history.beginLayer(newItem);
     d->creationInProgress = true;
     d->setSelection({{newItem->id}, newItem->id});
 }
@@ -1376,6 +1432,9 @@ void AnnotationDocument::deselectItem()
 void AnnotationDocument::deleteSelectedItem()
 {
     commitSelectionTransform();
+    if (!d->discardPendingScaffolding()) {
+        return;
+    }
     if (d->selectedIds.isEmpty()) {
         return;
     }
@@ -1530,6 +1589,9 @@ LayerId AnnotationDocument::mergeSelectedItems()
 {
     commitSelectionTransform();
     d->selectedItemWrapper->commitChanges();
+    if (!d->discardPendingScaffolding()) {
+        return {};
+    }
     if (!canMergeSelection()) {
         return {};
     }
@@ -1688,6 +1750,9 @@ bool AnnotationDocument::commitSelectionTransform()
         }
         return committed;
     }
+    if (!d->discardPendingScaffolding()) {
+        return false;
+    }
     if (d->groupTempItems.isEmpty()) {
         return false;
     }
@@ -1796,6 +1861,15 @@ bool AnnotationDocument::isContentLocked(LayerId id) const
 }
 void AnnotationDocument::rasterizeLayer(LayerId id)
 {
+    // Rasterizing renders the layer as it currently looks, and what it currently looks like
+    // includes an open transform session and any uncommitted wrapper edit. Settle both first,
+    // the way merging and embedding do, or the bake is taken at stale bounds while the store
+    // copy the session still points at is replaced underneath it.
+    commitSelectionTransform();
+    d->selectedItemWrapper->commitChanges();
+    if (!d->discardPendingScaffolding()) {
+        return;
+    }
     const auto source = d->history.layerStore().find(id);
     const auto index = d->history.layerStore().indexOf(id);
     if (!source || index < 0 || source->kind == LayerKind::Raster || source->contentLocked || !source->visibleTraits()) {
@@ -1831,7 +1905,10 @@ void AnnotationDocument::rasterizeLayer(LayerId id)
     HistoryTransaction transaction;
     transaction.item = std::make_shared<HistoryItem>(rasterized);
     transaction.selectionBefore = d->selectionState();
-    transaction.selectionAfter = transaction.selectionBefore;
+    // Rasterizing is normally the answer to "this tool needs a raster layer", so the result
+    // has to end up selected: the gesture that asked for it retries against the selection, and
+    // by the time the confirmation is accepted the original press has long been released.
+    transaction.selectionAfter = SelectionState{{id}, id};
     transaction.deltas.append(UpdateLayer{*source, rasterized, index});
     const auto result = d->history.commit(std::move(transaction));
     if (!result.undoListChanged) {
@@ -1870,6 +1947,9 @@ void AnnotationDocument::setLayerHidden(LayerId id, bool hidden)
         }
         d->setSelection(selection);
     }
+    // Visibility stays out of history deliberately, but it does decide what the document
+    // renders and therefore what an export contains, so it still makes the document dirty.
+    setModified();
     Q_EMIT layerVisibilityChanged(id);
 }
 
@@ -1884,7 +1964,7 @@ void AnnotationDocument::setLayerLocked(LayerId id, bool locked)
         return;
     }
     layer->layerLocked = locked;
-    Q_EMIT layerLocksChanged();
+    d->notifyLayerLocksChanged();
 }
 
 void AnnotationDocument::setContentLocked(LayerId id, bool locked)
@@ -1894,7 +1974,7 @@ void AnnotationDocument::setContentLocked(LayerId id, bool locked)
         return;
     }
     layer->contentLocked = locked;
-    Q_EMIT layerLocksChanged();
+    d->notifyLayerLocksChanged();
 }
 
 void AnnotationDocument::setPropertyLocked(LayerId id, bool locked)
@@ -1913,11 +1993,25 @@ void AnnotationDocument::setPropertyLocked(LayerId id, bool locked)
         }
         d->setSelection(selection);
     }
-    Q_EMIT layerLocksChanged();
+    d->notifyLayerLocksChanged();
+}
+
+void AnnotationDocumentPrivate::notifyLayerLocksChanged()
+{
+    Q_EMIT q->layerLocksChanged();
+    // The locks also decide whether the selected layers can be merged, and both merge
+    // properties are notified by selectionChanged, so the Join Selected button sitting next to
+    // the lock button has to be re-evaluated here too. Without this it keeps the availability
+    // and the tooltip it had before the toggle until the selection itself changes: enabled but
+    // dead after locking, disabled with a stale reason after unlocking.
+    Q_EMIT q->selectionChanged();
 }
 
 LayerId AnnotationDocument::createRasterLayer()
 {
+    if (!d->discardPendingScaffolding()) {
+        return {};
+    }
     auto layer = std::make_shared<HistoryItem>();
     layer->id = d->history.allocateLayerId();
     layer->kind = LayerKind::Raster;
@@ -1945,6 +2039,9 @@ LayerId AnnotationDocument::createRasterLayer()
 
 bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas)
 {
+    if (!discardPendingScaffolding()) {
+        return false;
+    }
     const auto nextCanvas = canvas ? canvas : grownCanvasForItem(*item);
     if (nextCanvas && !canAllocateCanvas(*nextCanvas)) {
         return false;
@@ -1970,6 +2067,9 @@ bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item, con
 }
 bool AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
 {
+    if (!discardPendingScaffolding()) {
+        return false;
+    }
     const bool wasModified = history.isModified();
     const auto result = history.reorderLayer(id, index);
     if (!result.undoListChanged) {
@@ -2039,7 +2139,7 @@ SelectedItemWrapper::~SelectedItemWrapper() = default;
 
 void SelectedItemWrapperPrivate::setSelectedItem(const HistoryItem::const_shared_ptr &historyItem)
 {
-    if (selectedItem.lock() == historyItem //
+    if ((selectedItem.lock() == historyItem && !pendingNotification) //
         || (historyItem && !Traits::canBeVisible(historyItem->traits()))) {
         return;
     }
@@ -2072,7 +2172,11 @@ void SelectedItemWrapperPrivate::setSelectedItem(const HistoryItem::const_shared
     } else {
         reset();
     }
-    // all bindings using the selectedItem property should be re-evalulated when emitted
+    // All bindings using the selectedItem property, and every wrapper property describing the
+    // item it holds, should be re-evaluated when these are emitted. This is also the delivery
+    // of whatever reset() cleared without notifying.
+    pendingNotification = false;
+    Q_EMIT q->selectedItemChanged();
     Q_EMIT document->selectedItemWrapperChanged();
 }
 
@@ -2176,8 +2280,10 @@ bool SelectedItemWrapperPrivate::reset()
     this->selectedItem.reset();
     options = AnnotationTool::NoOptions;
     transform = {};
-    // Not emitting selectedItemWrapperChanged.
-    // Use the return value to determine if that should be done when necessary.
+    // Not emitting selectedItemWrapperChanged: the caller puts the next selection in place
+    // first. The flag makes sure setSelectedItem() still notifies when that next selection is
+    // nothing at all, which is what a deselect looks like from here.
+    pendingNotification = true;
     return selectionChanged;
 }
 
@@ -2224,6 +2330,9 @@ void SelectedItemWrapper::setStrokeWidth(int width)
     Q_EMIT strokeWidthChanged();
     Q_EMIT geometryPathChanged();
     Q_EMIT mousePathChanged();
+    // The dashed outline and the transform handles are driven by the document's selection
+    // geometry, which just moved with the item's extent.
+    Q_EMIT d->document->selectionGeometryChanged();
 }
 
 QColor SelectedItemWrapper::strokeColor() const
@@ -2338,6 +2447,7 @@ void SelectedItemWrapper::setFont(const QFont &font)
     Q_EMIT fontChanged();
     Q_EMIT geometryPathChanged();
     Q_EMIT mousePathChanged();
+    Q_EMIT d->document->selectionGeometryChanged();
 }
 
 QColor SelectedItemWrapper::fontColor() const
@@ -2394,6 +2504,7 @@ void SelectedItemWrapper::setNumber(int number)
     Q_EMIT numberChanged();
     Q_EMIT geometryPathChanged();
     Q_EMIT mousePathChanged();
+    Q_EMIT d->document->selectionGeometryChanged();
 }
 
 QString SelectedItemWrapper::text() const
@@ -2425,6 +2536,7 @@ void SelectedItemWrapper::setText(const QString &string)
     Q_EMIT textChanged();
     Q_EMIT geometryPathChanged();
     Q_EMIT mousePathChanged();
+    Q_EMIT d->document->selectionGeometryChanged();
 }
 
 bool SelectedItemWrapper::hasShadow() const

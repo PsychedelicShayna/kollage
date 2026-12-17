@@ -54,14 +54,10 @@ enum Value {
 Q_ENUM_NS(Value)
 }
 
-struct KOLLAGE_EXPORT LayerRecord {
-    using shared_ptr = std::shared_ptr<LayerRecord>;
-    using const_shared_ptr = std::shared_ptr<const LayerRecord>;
-    using weak_ptr = std::weak_ptr<LayerRecord>;
-    using const_weak_ptr = std::weak_ptr<const LayerRecord>;
-
-    LayerId id = 0;
-    LayerKind kind = LayerKind::Rectangle;
+// Locks and visibility describe the layer itself, not the content it currently holds. They
+// are carried separately so that a history snapshot, which always predates every later lock
+// or visibility change, cannot revert them when it is applied.
+struct KOLLAGE_EXPORT LayerState {
     // Layer lock: the layer cannot be deleted. The bottom layer is always locked.
     bool layerLocked = false;
     // Content lock: nothing can be burned into this layer.
@@ -70,11 +66,30 @@ struct KOLLAGE_EXPORT LayerRecord {
     bool propertyLocked = false;
     // Visibility is view state and is intentionally not tracked in document history.
     bool hidden = false;
+
+    bool operator==(const LayerState &other) const = default;
+};
+
+struct KOLLAGE_EXPORT LayerRecord {
+    using shared_ptr = std::shared_ptr<LayerRecord>;
+    using const_shared_ptr = std::shared_ptr<const LayerRecord>;
+    using weak_ptr = std::weak_ptr<LayerRecord>;
+    using const_weak_ptr = std::weak_ptr<const LayerRecord>;
+
+    LayerId id = 0;
+    LayerKind kind = LayerKind::Rectangle;
+    // See LayerState: these four are the layer's own state and survive history snapshots.
+    bool layerLocked = false;
+    bool contentLocked = false;
+    bool propertyLocked = false;
+    bool hidden = false;
     Traits::OptTuple m_traits;
 
     bool operator==(const LayerRecord &other) const = default;
     const Traits::OptTuple &traits() const;
     Traits::OptTuple &traits();
+    LayerState state() const;
+    void setState(const LayerState &state);
     bool isValid() const;
     bool visibleTraits() const;
     QRectF renderRect() const;
@@ -90,6 +105,9 @@ public:
     bool empty() const;
     qsizetype indexOf(LayerId id) const;
     LayerRecord::shared_ptr find(LayerId id) const;
+    // Copy the live layer's state into a record that is about to leave the store, so that a
+    // later re-insertion of that record brings the layer back exactly as the user left it.
+    void captureState(LayerRecord &record) const;
 
     bool insert(qsizetype index, const LayerRecord::shared_ptr &layer);
     LayerRecord::shared_ptr remove(LayerId id, qsizetype *index = nullptr);

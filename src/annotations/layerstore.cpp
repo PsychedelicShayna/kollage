@@ -51,6 +51,19 @@ Traits::OptTuple &LayerRecord::traits()
     return m_traits;
 }
 
+LayerState LayerRecord::state() const
+{
+    return {layerLocked, contentLocked, propertyLocked, hidden};
+}
+
+void LayerRecord::setState(const LayerState &state)
+{
+    layerLocked = state.layerLocked;
+    contentLocked = state.contentLocked;
+    propertyLocked = state.propertyLocked;
+    hidden = state.hidden;
+}
+
 bool LayerRecord::isValid() const
 {
     const bool isMeta = std::get<Traits::Meta::Crop::Opt>(m_traits).has_value() || std::get<Traits::Meta::Transform::Opt>(m_traits).has_value();
@@ -120,15 +133,24 @@ LayerRecord::shared_ptr LayerStore::remove(LayerId id, qsizetype *index)
     return m_layers.takeAt(found);
 }
 
+void LayerStore::captureState(LayerRecord &record) const
+{
+    if (const auto current = find(record.id)) {
+        record.setState(current->state());
+    }
+}
+
 bool LayerStore::update(const LayerRecord &layer)
 {
     const auto current = find(layer.id);
     if (!current) {
         return false;
     }
-    const bool hidden = current->hidden;
+    // An update carries content from a history snapshot that necessarily predates every lock
+    // and visibility change made since it was recorded, so the live state survives it.
+    const auto state = current->state();
     *current = layer;
-    current->hidden = hidden;
+    current->setState(state);
     return true;
 }
 
