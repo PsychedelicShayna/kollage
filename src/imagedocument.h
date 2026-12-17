@@ -144,5 +144,5 @@ private:
     QUrl m_path;
     QStack<UndoCommand *> m_undos;
     QImage m_image;
-    bool m_edited;
+    bool m_edited = false;
 };
