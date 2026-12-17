@@ -1469,6 +1469,18 @@ void AnnotationModelTest::groupTransformHandlesEmptyLayers()
     QCOMPARE(document.renderToImage().pixelColor(14, 4), QColor(Qt::red));
     document.undo();
     QCOMPARE(document.renderToImage().pixelColor(4, 4), QColor(Qt::red));
+
+    // A corner resize is a scale about the group centre, the path that used to dereference the
+    // empty layer's missing geometry.
+    QVERIFY(document.beginSelectionTransform());
+    QMatrix4x4 scale;
+    scale.scale(2, 2);
+    document.applySelectionTransform(scale);
+    QVERIFY(document.commitSelectionTransform());
+    QCOMPARE(document.selectionGeometryBounds(), QRectF(-2, -2, 16, 16));
+    QCOMPARE(document.renderToImage().pixelColor(12, 12), QColor(Qt::red));
+    document.undo();
+    QCOMPARE(document.selectionGeometryBounds(), bounds);
 }
 
 void AnnotationModelTest::numberEditsDoNotRewindCounter()
