@@ -83,6 +83,9 @@ public:
     // Where a repaint is needed. Used to determine when to repaint or emit repaintNeeded.
     // Set using untransformed document coordinates
     QRegion repaintRegion;
+    // Set when applyCanvas() emitted repaintNeeded for the edit in progress, so that the edit is
+    // not announced a second time by repaintAfterEdit().
+    bool canvasAnnounced = false;
 
     // A temporary version of the item we want to edit so we can modify at will. This will be used
     // instead of the original item when rendering, but the original item will remain in history

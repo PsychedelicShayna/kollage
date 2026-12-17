@@ -208,7 +208,9 @@ void AnnotationDocumentPrivate::applyCanvas(PreparedCanvas prepared, const std::
     if (backgroundChanged) {
         Q_EMIT q->canvasBackgroundChanged();
     }
-    // Unconditionally repaint the whole canvas area; annotationsImage() paints it lazily.
+    // Unconditionally repaint the whole canvas area; annotationsImage() paints it lazily. When
+    // this emits, it is the announcement of the edit that changed the canvas.
+    canvasAnnounced = repaintRegion.isEmpty() || lastRepaintTypes != AnnotationDocument::RepaintType::All;
     setRepaintRegion();
 }
 
@@ -309,9 +311,6 @@ void AnnotationDocumentPrivate::insertBaseLayer(const QImage &image, const QRect
     Traits::initOptTuple(layer->traits());
     history.layerStore().insert(0, layer);
     baseId = layer->id;
-    // Replacing the document always repaints and is always announced, after the new base exists
-    // so that observers sampling it (the viewport's void tone) see the new image.
-    repaintAfterEdit(AnnotationDocument::RepaintType::All);
 }
 
 QSizeF AnnotationDocument::imageSize() const
@@ -366,9 +365,13 @@ bool AnnotationDocument::setBaseImage(const QImage &image)
     d->history.clearLists();
     d->historyBaseTransform = {};
     d->setSelection({}, true, true);
+    // The new base goes in before the canvas is applied, so the one announcement of the
+    // replacement (from the canvas change, or below when that was coalesced) already shows it
+    // to observers that sample it, such as the viewport's void tone.
+    d->insertBaseLayer(image, rect);
     d->applyCanvas(std::move(*prepared), QMatrix4x4{});
     d->history.setCanvasState(d->canvasState());
-    d->insertBaseLayer(image, rect);
+    d->repaintAfterEdit(RepaintType::All);
     Q_EMIT layersReset();
     if (sessionChanged) {
         Q_EMIT transformActiveChanged();
@@ -2692,6 +2695,10 @@ void AnnotationDocumentPrivate::repaintAfterEdit(AnnotationDocument::RepaintType
 {
     // Repaints are coalesced while one is pending, but every edit has to be announced: hosts
     // count document revisions by repaintNeeded, so a coalesced edit would look like no edit.
+    if (std::exchange(canvasAnnounced, false)) {
+        // The canvas change already announced this edit and scheduled a full repaint.
+        return;
+    }
     const bool coalesced = !repaintRegion.isEmpty() && lastRepaintTypes == types;
     setRepaintRegion(types);
     if (coalesced) {

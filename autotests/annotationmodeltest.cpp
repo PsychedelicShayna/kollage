@@ -2255,12 +2255,26 @@ void AnnotationModelTest::everyEditAnnouncesARepaint()
     QVERIFY(repaint.count() >= 1);
     repaint.clear();
 
+    // Edits that change the canvas are announced exactly once, whether or not a repaint was
+    // already pending when they started.
+    QVERIFY(document.resizeCanvas({0, 0, 40, 32}));
+    QCOMPARE(repaint.count(), 1);
+    repaint.clear();
+    document.setCanvasBackground(Qt::green);
+    QCOMPARE(repaint.count(), 1);
+    repaint.clear();
     QVERIFY(document.setBaseImage(filledImage({32, 32}, Qt::white)));
-    QVERIFY(repaint.count() >= 1);
-    QVERIFY(viewport.voidTone() != blackTone);
+    QCOMPARE(repaint.count(), 1);
+    const auto whiteTone = viewport.voidTone();
+    QVERIFY(whiteTone != blackTone);
+    repaint.clear();
+    // A same-size replacement straight after, with the previous repaint still pending.
+    QVERIFY(document.setBaseImage(filledImage({32, 32}, Qt::black)));
+    QCOMPARE(repaint.count(), 1);
+    QCOMPARE(viewport.voidTone(), blackTone);
     repaint.clear();
     document.clearAnnotations();
-    QVERIFY(repaint.count() >= 1);
+    QCOMPARE(repaint.count(), 1);
 }
 
 void AnnotationModelTest::lockedTextIsNeverJoined()
