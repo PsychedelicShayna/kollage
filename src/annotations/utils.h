@@ -288,18 +288,16 @@ public:
     handleResizeProperties(qreal dx, qreal dy, int edges, AnnotationDocument *document, bool preserveAspectRatio = false, bool centerResize = false)
     {
         Q_ASSERT(document != nullptr);
-        // The document can be rotated
-        const auto &documentTransform = document->transform();
-        auto delta = documentTransform.map(QPointF{dx, dy});
+        // The document can be rotated or mirrored. Only its linear part relates a document vector
+        // to the vector the user sees.
+        QMatrix4x4 linear = document->transform();
+        linear.setColumn(3, {0, 0, 0, 1});
+        auto delta = linear.map(QPointF{dx, dy});
         if ((!std::isfinite(delta.x()) || delta.x() == 0) && (!std::isfinite(delta.y()) || delta.y() == 0)) {
             return {};
         }
 
-        const auto pathSize = [&]() -> QSizeF {
-            const auto rect = document->selectionGeometryBounds();
-            const auto size = documentTransform.map(QPointF{rect.width(), rect.height()});
-            return {std::abs(size.x()), std::abs(size.y())};
-        }();
+        const auto pathSize = linear.mapRect(document->selectionGeometryBounds()).size();
         const bool leftEdge = (edges & Qt::LeftEdge) != 0;
         const bool rightEdge = (edges & Qt::RightEdge) != 0;
         const bool topEdge = (edges & Qt::TopEdge) != 0;
@@ -365,16 +363,14 @@ public:
         if (centerResize) {
             delta = {};
         }
-        // The matrix to be sent as an argument.
-        QMatrix4x4 matrix;
-        // Put the translation first to avoid scaling it
-        delta = documentTransform.inverted().map(delta);
-        matrix.translate(delta.x(), delta.y());
-        QTransform scaleTransform;
-        const auto radianZRotation = std::atan2(documentTransform(1, 0), documentTransform(0, 0));
-        scaleTransform.rotateRadians(radianZRotation);
-        const auto rotatedScale = scaleTransform.map(QPointF(xScale, yScale));
-        matrix.scale(rotatedScale.x(), rotatedScale.y());
+        // The handle works in what the user sees (the document as rendered), so the scale and
+        // translation above are along the rendered axes. Conjugating them with the linear part of
+        // the document transform expresses the same change in document coordinates; rotating the
+        // pair of factors instead would reflect the item under a mirror or a quarter turn.
+        QMatrix4x4 viewChange;
+        viewChange.translate(delta.x(), delta.y());
+        viewChange.scale(xScale, yScale);
+        const QMatrix4x4 matrix = linear.inverted() * viewChange * linear;
         return {{u"edges"_s, edges}, {u"matrix"_s, matrix}};
     }
 };

@@ -71,6 +71,8 @@ public:
     QMatrix4x4 renderTransform;
     // transform for processing annotation input
     QMatrix4x4 inputTransform;
+    // The transform history falls back to when no recorded transform remains (after a clear).
+    QMatrix4x4 historyBaseTransform;
     // A canvas-sized image filled with the canvas background colour.
     QImage backgroundImage;
     // An image containing just the annotations.
@@ -229,4 +231,6 @@ public:
     void setRepaintRegion(const QRectF &rect, AnnotationDocument::RepaintTypes types = AnnotationDocument::RepaintType::Annotations);
     // Unconditionally repaint. Defaults to All because that is most common for this function.
     void setRepaintRegion(AnnotationDocument::RepaintTypes types = AnnotationDocument::RepaintType::All);
+    // setRepaintRegion() for an edit: always emits repaintNeeded, even when coalesced.
+    void repaintAfterEdit(AnnotationDocument::RepaintTypes types);
 };

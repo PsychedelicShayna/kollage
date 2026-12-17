@@ -283,7 +283,8 @@ std::optional<CanvasState> AnnotationDocumentPrivate::grownCanvasForItem(const H
     if (canvasRect.isEmpty() || !Traits::canBeVisible(item.traits()) || item.renderRect().isEmpty()) {
         return std::nullopt;
     }
-    const auto grownRect = snapOutward(canvasRect.united(item.renderRect()), imageDpr);
+    // The canvas rect lives in transformed (rendered) coordinates; layers do not.
+    const auto grownRect = snapOutward(canvasRect.united(transform.mapRect(item.renderRect())), imageDpr);
     if (grownRect == canvasRect) {
         return std::nullopt;
     }
@@ -308,7 +309,9 @@ void AnnotationDocumentPrivate::insertBaseLayer(const QImage &image, const QRect
     Traits::initOptTuple(layer->traits());
     history.layerStore().insert(0, layer);
     baseId = layer->id;
-    setRepaintRegion(AnnotationDocument::RepaintType::All);
+    // Replacing the document always repaints and is always announced, after the new base exists
+    // so that observers sampling it (the viewport's void tone) see the new image.
+    repaintAfterEdit(AnnotationDocument::RepaintType::All);
 }
 
 QSizeF AnnotationDocument::imageSize() const
@@ -361,6 +364,7 @@ bool AnnotationDocument::setBaseImage(const QImage &image)
     d->placementActive = false;
     d->moveActive = false;
     d->history.clearLists();
+    d->historyBaseTransform = {};
     d->setSelection({}, true, true);
     d->applyCanvas(std::move(*prepared), QMatrix4x4{});
     d->history.setCanvasState(d->canvasState());
@@ -520,6 +524,8 @@ void AnnotationDocument::clearAnnotations()
     d->placementActive = false;
     d->moveActive = false;
     d->history.clearLists();
+    // The canvas keeps its orientation; undoing a later rotation has to come back to it.
+    d->historyBaseTransform = d->transform;
     d->history.setCanvasState(d->canvasState());
     if (keptBase) {
         d->history.layerStore().insert(0, keptBase);
@@ -539,7 +545,7 @@ void AnnotationDocument::clearAnnotations()
     if (wasModified != d->history.isModified()) {
         Q_EMIT modifiedChanged();
     }
-    d->setRepaintRegion(RepaintType::Annotations);
+    d->repaintAfterEdit(RepaintType::Annotations);
 }
 
 void AnnotationDocument::clear()
@@ -547,6 +553,7 @@ void AnnotationDocument::clear()
     clearAnnotations();
     Q_EMIT layersAboutToReset();
     d->history.clearLists();
+    d->historyBaseTransform = {};
     d->baseId = 0;
     d->resetCanvas();
     // An empty document has no image whose pixel ratio it could inherit.
@@ -1106,7 +1113,7 @@ bool AnnotationDocumentPrivate::commitTransaction(HistoryTransaction transaction
         applyCanvas(std::move(*prepared));
     }
     ++backdropRevision;
-    setRepaintRegion(AnnotationDocument::RepaintType::Annotations);
+    repaintAfterEdit(AnnotationDocument::RepaintType::Annotations);
     if (restoreSelection) {
         restoreHistorySelection();
     }
@@ -1205,7 +1212,7 @@ bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requested
     }
 
     ++backdropRevision;
-    setRepaintRegion(AnnotationDocument::RepaintType::Annotations);
+    repaintAfterEdit(AnnotationDocument::RepaintType::Annotations);
     restoreHistorySelection();
     emitHistorySignals(result, wasModified);
     return true;
@@ -1215,7 +1222,9 @@ bool AnnotationDocumentPrivate::joinRecordedLayer(LayerId id, const PaintPlan &r
 {
     auto &store = history.layerStore();
     const auto source = store.find(id);
-    if (!source || !source->visibleTraits() || source->hidden) {
+    // Joining rasterizes the source and, into a target, removes it: a content lock (or a layer
+    // lock, which includes it) set while the text was being edited forbids both.
+    if (!source || !source->visibleTraits() || source->hidden || contentLocked(*source)) {
         return false;
     }
     auto plan = requestedPlan;
@@ -1425,13 +1434,13 @@ static std::optional<int> insertedNumber(const HistoryTransaction &transaction)
     return std::nullopt;
 }
 
-static std::optional<QMatrix4x4> transformAfterTraversal(const History &history, const HistoryItem::shared_ptr &item)
+static std::optional<QMatrix4x4> transformAfterTraversal(const History &history, const HistoryItem::shared_ptr &item, const QMatrix4x4 &base)
 {
     if (!item || !std::get<Traits::Meta::Transform::Opt>(item->traits())) {
         return std::nullopt;
     }
     const auto latest = history.lastTransformItem();
-    return latest ? std::get<Traits::Meta::Transform::Opt>(latest->traits())->matrix : QMatrix4x4{};
+    return latest ? std::get<Traits::Meta::Transform::Opt>(latest->traits())->matrix : base;
 }
 
 void AnnotationDocument::undo()
@@ -1460,12 +1469,12 @@ void AnnotationDocument::undo()
     if (!d->history.undo()) {
         return;
     }
-    if (!d->syncCanvasToHistory(transformAfterTraversal(d->history, item))) {
+    if (!d->syncCanvasToHistory(transformAfterTraversal(d->history, item, d->historyBaseTransform))) {
         d->history.redo();
         return;
     }
     ++d->backdropRevision;
-    d->setRepaintRegion(RepaintType::Annotations);
+    d->repaintAfterEdit(RepaintType::Annotations);
     d->restoreHistorySelection();
     if (number) {
         d->tool->setNumber(*number);
@@ -1503,12 +1512,12 @@ void AnnotationDocument::redo()
     if (!d->history.redo()) {
         return;
     }
-    if (!d->syncCanvasToHistory(transformAfterTraversal(d->history, item))) {
+    if (!d->syncCanvasToHistory(transformAfterTraversal(d->history, item, d->historyBaseTransform))) {
         d->history.undo();
         return;
     }
     ++d->backdropRevision;
-    d->setRepaintRegion(RepaintType::Annotations);
+    d->repaintAfterEdit(RepaintType::Annotations);
     d->restoreHistorySelection();
     if (number) {
         d->tool->setNumber(*number + 1);
@@ -2158,7 +2167,8 @@ bool AnnotationDocument::beginSelectionTransform()
     bool hasGeometry = false;
     for (const auto id : std::as_const(d->selectedIds)) {
         const auto layer = d->history.layerStore().find(id);
-        if (!layer || d->propertyLocked(*layer)) {
+        // A hidden layer is inert (D32): no handles, no move, wherever it was selected from.
+        if (!layer || d->propertyLocked(*layer) || layer->hidden) {
             return false;
         }
         hasGeometry |= Traits::canBeVisible(layer->traits());
@@ -2259,7 +2269,7 @@ static bool commitTemporaryItems(AnnotationDocumentPrivate *d)
         if (!transaction.item || before->id == selection.primary) {
             transaction.item = before;
         }
-        grown = grown.united(after.renderRect());
+        grown = grown.united(d->transform.mapRect(after.renderRect()));
     }
     if (transaction.deltas.isEmpty()) {
         return false;
@@ -2289,7 +2299,7 @@ void AnnotationDocumentPrivate::previewMove(const QPointF &delta, LayerId transi
         // Everything moves together or nothing moves (D32): one frozen member stops the drag.
         for (const auto id : ids) {
             const auto layer = history.layerStore().find(id);
-            if (!layer || propertyLocked(*layer)) {
+            if (!layer || propertyLocked(*layer) || layer->hidden) {
                 return;
             }
         }
@@ -2605,12 +2615,17 @@ bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item, con
         applyCanvas(std::move(*prepared), newTransform);
     }
     ++backdropRevision;
+    repaintAfterEdit(AnnotationDocument::RepaintType::Annotations);
     emitHistorySignals(result, wasModified);
     return true;
 }
 
 bool AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
 {
+    // Like every other edit, reordering first records anything still open.
+    q->commitSelectionTransform();
+    commitMove();
+    selectedItemWrapper->commitChanges();
     if (!discardPendingScaffolding()) {
         return false;
     }
@@ -2620,7 +2635,7 @@ bool AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
         return false;
     }
     ++backdropRevision;
-    setRepaintRegion(AnnotationDocument::RepaintType::Annotations);
+    repaintAfterEdit(AnnotationDocument::RepaintType::Annotations);
     Q_EMIT q->selectionChanged();
     emitHistorySignals(result, wasModified);
     return true;
@@ -2670,6 +2685,17 @@ void AnnotationDocumentPrivate::setRepaintRegion(AnnotationDocument::RepaintType
     lastRepaintTypes = types;
     if (emitRepaintNeeded) {
         Q_EMIT q->repaintNeeded(lastRepaintTypes);
+    }
+}
+
+void AnnotationDocumentPrivate::repaintAfterEdit(AnnotationDocument::RepaintTypes types)
+{
+    // Repaints are coalesced while one is pending, but every edit has to be announced: hosts
+    // count document revisions by repaintNeeded, so a coalesced edit would look like no edit.
+    const bool coalesced = !repaintRegion.isEmpty() && lastRepaintTypes == types;
+    setRepaintRegion(types);
+    if (coalesced) {
+        Q_EMIT q->repaintNeeded(types);
     }
 }
 
@@ -2809,6 +2835,7 @@ bool SelectedItemWrapper::commitChanges()
         if (!result.undoListChanged) {
             return false;
         }
+        d->document->d->repaintAfterEdit(AnnotationDocument::RepaintType::Annotations);
         d->document->d->creationInProgress = false;
         d->reset();
         d->setSelectedItem(pendingItem);

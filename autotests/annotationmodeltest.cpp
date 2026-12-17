@@ -73,6 +73,13 @@ private Q_SLOTS:
     void highlighterBakeIsNotAStaleCopy();
     void effectsFollowDocumentTransforms();
     void reselectedObjectsStayEditable();
+    void everyEditAnnouncesARepaint();
+    void lockedTextIsNeverJoined();
+    void canvasGrowsInRenderedSpace();
+    void resizeUnderMirrorKeepsOrientation();
+    void reorderSettlesOpenEdits();
+    void hiddenLayersCannotTransform();
+    void undoAfterClearKeepsOrientation();
     void locksAreIndependent();
 };
 
@@ -2211,6 +2218,233 @@ int main(int argc, char **argv)
     QGuiApplication application(argc, argv);
     AnnotationModelTest test;
     return QTest::qExec(&test, argc, argv);
+}
+
+void AnnotationModelTest::everyEditAnnouncesARepaint()
+{
+    // Hosts count document revisions by repaintNeeded. Nothing here paints, so every repaint
+    // stays pending; each edit must still be announced, and a replaced base image must be
+    // visible to whoever handles the announcement.
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({32, 32}, Qt::black));
+    QQuickWindow window;
+    TestViewport viewport;
+    viewport.setParentItem(window.contentItem());
+    viewport.setSize({32, 32});
+    viewport.setViewportRect({0, 0, 32, 32});
+    viewport.setDocument(&document);
+    const auto blackTone = viewport.voidTone();
+    QSignalSpy repaint(&document, &AnnotationDocument::repaintNeeded);
+
+    drawRectangle(document, {2, 2, 4, 4}, Qt::red);
+    QVERIFY(repaint.count() >= 1);
+    repaint.clear();
+    const auto rect = drawRectangle(document, {10, 2, 4, 4}, Qt::blue);
+    QVERIFY(repaint.count() >= 1);
+    repaint.clear();
+    document.setLayerHidden(rect, true);
+    QVERIFY(repaint.count() >= 1);
+    repaint.clear();
+    document.undo();
+    QVERIFY(repaint.count() >= 1);
+    repaint.clear();
+    document.redo();
+    QVERIFY(repaint.count() >= 1);
+    repaint.clear();
+    QVERIFY(document.moveLayer(rect, 1));
+    QVERIFY(repaint.count() >= 1);
+    repaint.clear();
+
+    QVERIFY(document.setBaseImage(filledImage({32, 32}, Qt::white)));
+    QVERIFY(repaint.count() >= 1);
+    QVERIFY(viewport.voidTone() != blackTone);
+    repaint.clear();
+    document.clearAnnotations();
+    QVERIFY(repaint.count() >= 1);
+}
+
+void AnnotationModelTest::lockedTextIsNeverJoined()
+{
+    // Auto-join burns text in when its editing ends. A lock set while it was being edited
+    // wins: the text stays a text layer, whether a paint layer was waiting for it or not.
+    using Setter = void (AnnotationDocument::*)(LayerId, bool);
+    for (const Setter lock : {&AnnotationDocument::setContentLocked, &AnnotationDocument::setLayerLocked}) {
+        for (const bool withPaintLayer : {true, false}) {
+            AnnotationDocument document;
+            document.setBaseImage(filledImage({48, 48}, Qt::white));
+            document.setAutoJoinEnabled(true);
+            if (withPaintLayer) {
+                document.createRasterLayer();
+            }
+            document.tool()->setType(AnnotationTool::TextTool);
+            document.beginItem({8, 8});
+            document.selectedItemWrapper()->setText(QStringLiteral("Hi"));
+            document.finishItem();
+            const auto text = document.selectedLayerId();
+            QVERIFY(text);
+            (document.*lock)(text, true);
+            const auto layers = document.layerCount();
+            document.tool()->setType(AnnotationTool::RectangleTool);
+            QCOMPARE(document.layerCount(), layers);
+            const auto row = document.layerModel()->index(0);
+            QCOMPARE(row.data(LayerModel::LayerIdRole).toULongLong(), text);
+            QVERIFY(row.data(LayerModel::KindRole).toInt() != static_cast<int>(LayerKind::Raster));
+        }
+    }
+}
+
+void AnnotationModelTest::canvasGrowsInRenderedSpace()
+{
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({40, 20}, Qt::white));
+    QMatrix4x4 mirror;
+    mirror.scale(-1, 1);
+    document.applyTransform(mirror);
+    const auto canvas = document.canvasRect();
+    const auto image = filledImage({8, 8}, Qt::blue);
+
+    // A placement inside the mirrored canvas leaves it as it is.
+    QVERIFY(document.insertImage(image, QPointF(4, 4)));
+    QVERIFY(document.commitSelectionTransform());
+    QCOMPARE(document.canvasRect(), canvas);
+    QCOMPARE(document.renderToImage().size(), QSize(40, 20));
+
+    // One hanging 4 px past the document's right edge grows the canvas by 4 px, and all of
+    // the image is rendered.
+    QVERIFY(document.insertImage(image, QPointF(36, 4)));
+    QVERIFY(document.commitSelectionTransform());
+    QCOMPARE(document.canvasRect().width(), 44.0);
+    const auto grown = document.renderToImage();
+    int blue = 0;
+    for (int x = 0; x < grown.width(); ++x) {
+        blue += grown.pixelColor(x, 8) == QColor(Qt::blue);
+    }
+    QCOMPARE(blue, 16);
+    document.undo();
+    QCOMPARE(document.canvasRect(), canvas);
+}
+
+// The centre of the pixels of one colour.
+static QPointF centroidOf(const QImage &image, const QColor &color)
+{
+    QPointF sum;
+    int count = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            if (image.pixelColor(x, y) == color) {
+                sum += QPointF(x, y);
+                ++count;
+            }
+        }
+    }
+    return count ? sum / count : QPointF();
+}
+
+void AnnotationModelTest::resizeUnderMirrorKeepsOrientation()
+{
+    // Drag the on-screen right handle 5 px right, in five pointer events, on a mirrored and on
+    // a quarter-turned document: the image grows 5 px wide on screen and never flips.
+    QMatrix4x4 mirror;
+    mirror.scale(-1, 1);
+    QMatrix4x4 quarterTurn;
+    quarterTurn.rotate(90, 0, 0, 1);
+    for (const auto &documentTransform : {mirror, quarterTurn}) {
+        AnnotationDocument document;
+        document.setBaseImage(filledImage({40, 40}, Qt::white));
+        document.applyTransform(documentTransform);
+        QImage halves(20, 10, QImage::Format_ARGB32_Premultiplied);
+        halves.fill(Qt::red);
+        for (int y = 0; y < 10; ++y) {
+            for (int x = 10; x < 20; ++x) {
+                halves.setPixelColor(x, y, Qt::blue);
+            }
+        }
+        QVERIFY(document.insertImage(halves, QPointF(10, 15)));
+        QVERIFY(document.commitSelectionTransform());
+        auto rendered = document.renderToImage();
+        const auto before = centroidOf(rendered, Qt::blue) - centroidOf(rendered, Qt::red);
+        const auto screenBounds = [&document] {
+            return document.renderTransform().mapRect(document.selectionGeometryBounds());
+        };
+        const auto boundsBefore = screenBounds();
+
+        // One screen pixel to the right, expressed in document coordinates.
+        QMatrix4x4 linear = document.transform();
+        linear.setColumn(3, {0, 0, 0, 1});
+        const auto step = linear.inverted().map(QPointF(1, 0));
+        QVERIFY(document.beginSelectionTransform());
+        int edges = Qt::RightEdge;
+        for (int i = 0; i < 5; ++i) {
+            const auto resize = Utils::handleResizeProperties(step.x(), step.y(), edges, &document);
+            edges = resize.value(QStringLiteral("edges")).toInt();
+            document.applySelectionTransform(resize.value(QStringLiteral("matrix")).value<QMatrix4x4>());
+        }
+        QVERIFY(document.commitSelectionTransform());
+        const auto boundsAfter = screenBounds();
+        QVERIFY(std::abs(boundsAfter.width() - boundsBefore.width() - 5) < 1e-4);
+        QVERIFY(std::abs(boundsAfter.left() - boundsBefore.left()) < 1e-4);
+        QVERIFY(std::abs(boundsAfter.height() - boundsBefore.height()) < 1e-4);
+        rendered = document.renderToImage();
+        const auto after = centroidOf(rendered, Qt::blue) - centroidOf(rendered, Qt::red);
+        // Same direction on screen from red to blue: no reflection.
+        QVERIFY2(QPointF::dotProduct(before, after) > 0,
+                 qPrintable(QStringLiteral("%1,%2 -> %3,%4").arg(before.x()).arg(before.y()).arg(after.x()).arg(after.y())));
+    }
+}
+
+void AnnotationModelTest::reorderSettlesOpenEdits()
+{
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({32, 32}, Qt::white));
+    const auto rect = drawRectangle(document, {4, 4, 8, 8}, Qt::red);
+    drawRectangle(document, {20, 20, 4, 4}, Qt::blue);
+    document.selectLayer(rect);
+    document.selectedItemWrapper()->setFillColor(Qt::green);
+    const auto depth = document.undoStackDepth();
+    // Reordering records the waiting colour edit first, then itself.
+    QVERIFY(document.moveLayer(rect, 2));
+    QCOMPARE(document.undoStackDepth(), depth + 2);
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::green));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::green));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(8, 8), QColor(Qt::red));
+}
+
+void AnnotationModelTest::hiddenLayersCannotTransform()
+{
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({32, 32}, Qt::white));
+    const auto rect = drawRectangle(document, {4, 4, 8, 8}, Qt::red);
+    document.setLayerHidden(rect, true);
+    document.selectLayer(rect);
+    QCOMPARE(document.primaryLayerId(), rect);
+    QVERIFY(!document.beginSelectionTransform());
+    QVERIFY(!document.transformActive());
+}
+
+void AnnotationModelTest::undoAfterClearKeepsOrientation()
+{
+    AnnotationDocument document;
+    QImage base(40, 20, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+    for (int y = 0; y < 20; ++y) {
+        for (int x = 0; x < 10; ++x) {
+            base.setPixelColor(x, y, Qt::red);
+        }
+    }
+    document.setBaseImage(base);
+    QMatrix4x4 mirror;
+    mirror.scale(-1, 1);
+    document.applyTransform(mirror);
+    drawRectangle(document, {20, 5, 4, 4}, Qt::blue);
+    document.clearAnnotations();
+    const auto cleared = document.renderToImage();
+    QCOMPARE(cleared.pixelColor(35, 10), QColor(Qt::red));
+    document.applyTransform(mirror);
+    QCOMPARE(document.renderToImage().pixelColor(5, 10), QColor(Qt::red));
+    document.undo();
+    QCOMPARE(document.renderToImage(), cleared);
 }
 
 #include "annotationmodeltest.moc"
