@@ -158,9 +158,9 @@ public:
     bool dropUncommittedState();
     CanvasState canvasState() const;
     std::optional<CanvasState> grownCanvasForItem(const HistoryItem &item) const;
-    // Bring the canvas in line with history after a traversal. Returns false when it cannot be
-    // allocated, in which case the caller rolls the traversal back.
-    bool syncCanvasToHistory(const std::optional<QMatrix4x4> &transform);
+    // Undo (backward) or redo one transaction, allocating any canvas it needs first so that a
+    // failure leaves history and the canvas untouched. Returns whether it stepped.
+    bool stepHistory(bool backward);
     // Begin a pending layer, placed directly above its paint target when it will be burned in.
     HistoryItem::shared_ptr beginPendingLayer(const HistoryItem::shared_ptr &item, const PaintPlan &plan);
 
@@ -196,6 +196,11 @@ public:
     // Render the layers [first, end) within bounds into a new image; null on allocation failure.
     QImage bakeRange(qsizetype first, qsizetype end, const QRectF &bounds) const;
     static void makeRaster(LayerRecord &layer, const QRectF &bounds, const QImage &pixels);
+    // The rectangle of a raster layer whose pixels lie exactly on the document's pixel grid.
+    std::optional<QRectF> alignedRasterRect(const LayerRecord &layer) const;
+    // The change burning the item at targetIndex + 1 (covering itemRect) into target makes;
+    // nullopt on allocation failure. Uses a patch when target is an aligned raster.
+    std::optional<AutoJoinLayer> joinInto(const LayerRecord &target, qsizetype targetIndex, const QRectF &itemRect, LayerId strokeId) const;
     // Commit a transaction and tell every observer. Returns whether it was recorded.
     bool commitTransaction(HistoryTransaction transaction, bool restoreSelection = true);
     void emitHistorySignals(const History::ListsChangedResult &result, bool wasModified);

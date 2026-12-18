@@ -173,9 +173,10 @@ struct AutoJoinLayer {
     LayerRecord before;
     LayerRecord after;
     LayerId strokeId = 0;
-    // Painting into a raster layer changes a small part of it. When set, before and after carry
-    // no pixels: each raster is rebuilt from the live layer and the changed pixels, so a stroke
-    // costs its own area in history instead of a copy of the whole layer.
+    // Painting into a raster layer changes a small part of it. When set, before carries no
+    // pixels, and after carries them only until the change is first recorded: each raster is
+    // rebuilt from the live layer and the changed pixels, so a stroke costs its own area in
+    // history instead of a copy of the whole layer.
     struct Patch {
         // Device pixels of the two rasters, and where the before raster sits in the after one.
         QSize beforeSize;

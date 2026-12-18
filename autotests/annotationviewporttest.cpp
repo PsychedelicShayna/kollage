@@ -598,14 +598,33 @@ void AnnotationViewportTest::moveFollowsAndCancels()
     QTest::mousePress(&view.window, Qt::LeftButton, {}, {35, 40});
     QTest::mouseMove(&view.window, {85, 90});
     document.rasterizeLayer(red);
-    QTest::mouseRelease(&view.window, Qt::LeftButton, {}, {85, 90});
+    // That command ended the drag's move; the rest of the drag does not start another one.
+    QTest::mouseMove(&view.window, {95, 100});
+    QTest::mouseRelease(&view.window, Qt::LeftButton, {}, {95, 100});
     QCOMPARE(document.undoStackDepth(), depth + 2);
     QCOMPARE(document.renderToImage().pixelColor(120, 110), QColor(Qt::red));
+    QCOMPARE(document.renderToImage().pixelColor(140, 115), QColor(Qt::white));
     QCOMPARE(document.renderToImage().pixelColor(25, 25), QColor(Qt::white));
     QCOMPARE(document.layerModel()->index(0).data(LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
     document.undo();
     document.undo();
     QCOMPARE(document.renderToImage(), before);
+
+    // Undo mid-drag takes the move back for good: moving on and releasing elsewhere records
+    // nothing, for a Select drag and for Shift+right alike.
+    document.selectLayer(red);
+    for (const auto button : {Qt::LeftButton, Qt::RightButton}) {
+        const auto mods = button == Qt::RightButton ? Qt::ShiftModifier : Qt::NoModifier;
+        QTest::mousePress(&view.window, button, mods, {35, 40});
+        QTest::mouseMove(&view.window, {85, 90});
+        QVERIFY(document.selectionPath().contains(QPointF(120, 110)));
+        document.undo();
+        QVERIFY(!document.selectionPath().contains(QPointF(120, 110)));
+        QTest::mouseMove(&view.window, {95, 100});
+        QTest::mouseRelease(&view.window, button, mods, {100, 105});
+        QCOMPARE(document.renderToImage(), before);
+        QCOMPARE(document.undoStackDepth(), depth);
+    }
 }
 
 void AnnotationViewportTest::frozenSelectionLetsDragsThrough()
@@ -631,6 +650,24 @@ void AnnotationViewportTest::frozenSelectionLetsDragsThrough()
     QVERIFY(view.viewport.rubberBandActive());
     QTest::mouseRelease(&view.window, Qt::LeftButton, {}, {200, 160});
     QCOMPARE(document.selectedLayerId(), blue);
+
+    // In a group frozen by one property-locked member, a drag on the free member moves that
+    // member alone instead of being refused as a move of the whole group.
+    const auto green = rectangle(document, {150, 110, 40, 30}, Qt::green);
+    const auto locked = rectangle(document, {150, 20, 40, 30}, Qt::magenta);
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.setPropertyLocked(locked, true);
+    document.selectLayer(locked);
+    document.toggleLayerSelection(green);
+    QVERIFY(document.hasMultipleSelection());
+    const auto groupDepth = document.undoStackDepth();
+    view.drag({160, 120}, {140, 120});
+    QCOMPARE(document.selectedLayerId(), green);
+    QVERIFY(!document.hasMultipleSelection());
+    QCOMPARE(document.undoStackDepth(), groupDepth + 1);
+    QCOMPARE(document.renderToImage().pixelColor(135, 125), QColor(Qt::green));
+    QCOMPARE(document.renderToImage().pixelColor(185, 125), QColor(Qt::white));
+    QCOMPARE(document.renderToImage().pixelColor(170, 35), QColor(Qt::magenta));
 }
 
 void AnnotationViewportTest::emptyTextDoesNotStrandMoves()

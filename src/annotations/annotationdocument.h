@@ -362,6 +362,7 @@ private:
     friend class SelectedItemWrapperPrivate;
     friend class AnnotationViewport;
     friend class LayerModel;
+    friend class AnnotationModelTest; // Inspects what history keeps for a stroke.
 
     std::unique_ptr<AnnotationDocumentPrivate> d;
 };

@@ -43,6 +43,8 @@ public:
     QPointF scenePressPosition;
     LayerId pressHit = 0;
     bool pressInsideSelection = false;
+    // Whether this drag's move preview has begun, so that one ended from outside is noticed.
+    bool moveStarted = false;
     bool shiftClick = false;
     QRectF viewportRect;
     QPointF localHoverPosition;
@@ -307,6 +309,7 @@ void AnnotationViewportPrivate::clearPointerGesture()
 {
     gesture = Gesture::None;
     pressHit = 0;
+    moveStarted = false;
     acceptKeyReleaseEvents = false;
     if (rubberBandActive) {
         rubberBand = {};
@@ -554,7 +557,9 @@ void AnnotationViewport::advancePointerGesture(const QPointF &position, const QP
         // Wait for a drag before using selection bounds: a click on an overlapping
         // object still picks the topmost hit, while a drag moves the existing group.
         const auto hit = d->pressHit;
-        const bool startsOnSelection = d->pressInsideSelection || doc->d->selectedIds.contains(hit);
+        // The selection takes the drag only when it can move; a group frozen by a lock lets a
+        // drag on one of its free members move that member alone (D30/D32).
+        const bool startsOnSelection = d->pressInsideSelection || (doc->d->selectedIds.contains(hit) && doc->d->canMove(doc->d->selectedIds));
         if (!startsOnSelection && !hit) {
             d->gesture = Gesture::Band;
         } else {
@@ -597,20 +602,31 @@ void AnnotationViewport::advancePointerGesture(const QPointF &position, const QP
                 matrix.translate(delta.x(), delta.y());
                 doc->applySelectionTransform(matrix);
             }
-        } else if (d->gesture == Gesture::TransientMove) {
-            const auto target = d->pressHit;
-            const bool wasTransforming = doc->transformActive();
-            if (wasTransforming) {
-                doc->commitSelectionTransform();
-            }
-            if (doc && doc == d->document && d->gesture == Gesture::TransientMove) {
-                if (wasTransforming) {
-                    d->lastDocumentMovePos = documentInputTransform().map(position);
-                }
-                doc->d->previewMove(delta, target);
-            }
         } else {
-            doc->d->previewMove(delta);
+            if (d->moveStarted && !doc->d->moveActive) {
+                // Undo, or a command that settled it, ended this drag's move from outside; the
+                // rest of the drag must not start another one.
+                d->clearPointerGesture();
+                break;
+            }
+            if (d->gesture == Gesture::TransientMove) {
+                const auto target = d->pressHit;
+                const bool wasTransforming = doc->transformActive();
+                if (wasTransforming) {
+                    doc->commitSelectionTransform();
+                }
+                if (doc && doc == d->document && d->gesture == Gesture::TransientMove) {
+                    if (wasTransforming) {
+                        d->lastDocumentMovePos = documentInputTransform().map(position);
+                    }
+                    doc->d->previewMove(delta, target);
+                }
+            } else {
+                doc->d->previewMove(delta);
+            }
+            if (doc && doc == d->document && doc->d->moveActive) {
+                d->moveStarted = true;
+            }
         }
         break;
     }

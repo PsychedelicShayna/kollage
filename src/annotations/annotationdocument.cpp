@@ -15,8 +15,10 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QScreen>
+#include <QVarLengthArray>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <source_location>
 
@@ -257,27 +259,6 @@ void AnnotationDocumentPrivate::resetCanvas()
         Q_EMIT q->transformChanged();
     }
     Q_EMIT q->repaintNeeded(AnnotationDocument::RepaintType::All);
-}
-
-bool AnnotationDocumentPrivate::syncCanvasToHistory(const std::optional<QMatrix4x4> &newTransform)
-{
-    const auto &canvas = history.canvasState();
-    if (canvas == canvasState() && (!newTransform || *newTransform == transform)) {
-        return true;
-    }
-    if (canvas.rect.isEmpty()) {
-        // Undoing back to before the first content: there is no canvas to allocate.
-        canvasBackground = canvas.background;
-        imageDpr = canvas.dpr;
-        resetCanvas();
-        return true;
-    }
-    auto prepared = prepareCanvas(canvas);
-    if (!prepared) {
-        return false;
-    }
-    applyCanvas(std::move(*prepared), newTransform);
-    return true;
 }
 
 CanvasState AnnotationDocumentPrivate::canvasState() const
@@ -1086,6 +1067,76 @@ void AnnotationDocumentPrivate::makeRaster(LayerRecord &layer, const QRectF &bou
     Traits::initOptTuple(layer.traits());
 }
 
+std::optional<QRectF> AnnotationDocumentPrivate::alignedRasterRect(const LayerRecord &layer) const
+{
+    const auto &image = std::get<Traits::Image::Opt>(layer.traits());
+    const auto &geometry = std::get<Traits::Geometry::Opt>(layer.traits());
+    if (layer.kind != LayerKind::Raster || !image || !geometry || image->pixels.isNull() //
+        || image->pixels.format() != QImage::Format_RGBA8888_Premultiplied || image->pixels.devicePixelRatio() != imageDpr) {
+        return std::nullopt;
+    }
+    const auto rect = geometry->path.boundingRect();
+    QPainterPath plain;
+    plain.addRect(rect);
+    const auto onGrid = [this](qreal value) {
+        return std::abs(value * imageDpr - std::round(value * imageDpr)) < 1e-6;
+    };
+    if (geometry->path != plain || !onGrid(rect.left()) || !onGrid(rect.top()) || !onGrid(rect.right()) || !onGrid(rect.bottom())
+        || QSize(qRound(rect.width() * imageDpr), qRound(rect.height() * imageDpr)) != image->pixels.size()) {
+        return std::nullopt;
+    }
+    return rect;
+}
+
+std::optional<AutoJoinLayer> AnnotationDocumentPrivate::joinInto(const LayerRecord &target, qsizetype targetIndex, const QRectF &itemRect, LayerId strokeId) const
+{
+    QRectF bounds = itemRect;
+    if (Traits::canBeVisible(target.traits())) {
+        bounds = bounds.united(target.renderRect());
+    }
+    bounds = snapOutward(bounds, imageDpr);
+    AutoJoinLayer change{target, target, strokeId};
+
+    // A raster on the document's pixel grid keeps every pixel outside the item exactly: it is
+    // copied, only the item's own area is baked, and history keeps just that area before and
+    // after. A patch larger than half the result would cost more than whole snapshots, which
+    // share their pixels with the live layer, so those take the general path.
+    const auto region = snapOutward(itemRect, imageDpr).intersected(bounds);
+    const QSize regionSize(qRound(region.width() * imageDpr), qRound(region.height() * imageDpr));
+    const QSize afterSize(qRound(bounds.width() * imageDpr), qRound(bounds.height() * imageDpr));
+    const auto rasterRect = alignedRasterRect(target);
+    if (rasterRect && !regionSize.isEmpty() && 2 * qint64(regionSize.width()) * regionSize.height() <= qint64(afterSize.width()) * afterSize.height()) {
+        const auto toPixels = [&](const QPointF &point) {
+            return ((point - bounds.topLeft()) * imageDpr).toPoint();
+        };
+        const QImage &old = std::get<Traits::Image::Opt>(target.traits())->pixels;
+        const QImage regionPixels = bakeRange(targetIndex, targetIndex + 2, region);
+        QImage afterPixels = defaultImage(afterSize, imageDpr);
+        if (regionPixels.isNull() || afterPixels.isNull()) {
+            return std::nullopt;
+        }
+        const QPoint offset = toPixels(rasterRect->topLeft());
+        copyRasterPixels(afterPixels, offset, old, old.rect());
+        const QRect changed(toPixels(region.topLeft()), regionPixels.size());
+        AutoJoinLayer::Patch patch{old.size(), afterSize, offset, changed, afterPixels.copy(changed), regionPixels};
+        if (patch.beforePixels.isNull()) {
+            return std::nullopt;
+        }
+        copyRasterPixels(afterPixels, changed.topLeft(), regionPixels, regionPixels.rect());
+        makeRaster(change.after, bounds, afterPixels);
+        std::get<Traits::Image::Opt>(change.before.traits())->pixels = QImage();
+        change.patch = std::move(patch);
+        return change;
+    }
+
+    const auto pixels = bakeRange(targetIndex, targetIndex + 2, bounds);
+    if (pixels.isNull()) {
+        return std::nullopt;
+    }
+    makeRaster(change.after, bounds, pixels);
+    return change;
+}
+
 void AnnotationDocumentPrivate::emitHistorySignals(const History::ListsChangedResult &result, bool wasModified)
 {
     Q_EMIT q->undoStackDepthChanged();
@@ -1187,26 +1238,17 @@ bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requested
         const auto targetIndex = store.indexOf(target->id);
         // Bake the stroke directly above its target, as if nothing lay between them.
         store.reorder(pending->id, targetIndex + 1);
-        QRectF bounds = pending->renderRect();
-        if (Traits::canBeVisible(target->traits())) {
-            bounds = bounds.united(target->renderRect());
-        }
-        bounds = snapOutward(bounds, imageDpr);
-        const auto pixels = bakeRange(targetIndex, targetIndex + 2, bounds);
-        if (pixels.isNull()) {
+        // Only the pixels the gesture changed are kept for undo, not a copy of the whole layer.
+        auto change = joinInto(*target, targetIndex, pending->renderRect(), pending->id);
+        if (!change) {
             store.reorder(pending->id, pendingIndex);
             return fail();
         }
-        HistoryItem joined = *target;
-        makeRaster(joined, bounds, pixels);
         HistoryTransaction transaction;
         transaction.item = target;
         transaction.selectionBefore = history.selectionState();
         transaction.selectionAfter = selectionAfter ? selectionAfter : transaction.selectionBefore;
-        // Only the pixels the gesture changed are kept for undo, not a copy of the whole layer.
-        AutoJoinLayer change{*target, joined, pending->id};
-        History::compactRasterChange(change);
-        transaction.deltas.append(std::move(change));
+        transaction.deltas.append(std::move(*change));
         if (canvas) {
             transaction.deltas.append(ResizeCanvas{canvasState(), *canvas});
         }
@@ -1256,22 +1298,13 @@ bool AnnotationDocumentPrivate::joinRecordedLayer(LayerId id, const PaintPlan &r
             return false;
         }
         store.reorder(id, targetIndex + 1);
-        QRectF bounds = source->renderRect();
-        if (Traits::canBeVisible(target->traits())) {
-            bounds = bounds.united(target->renderRect());
-        }
-        bounds = snapOutward(bounds, imageDpr);
-        const auto pixels = bakeRange(targetIndex, targetIndex + 2, bounds);
+        auto change = joinInto(*target, targetIndex, source->renderRect(), 0);
         store.reorder(id, sourceIndex);
-        if (pixels.isNull()) {
+        if (!change) {
             return false;
         }
-        HistoryItem joined = *target;
-        makeRaster(joined, bounds, pixels);
-        AutoJoinLayer change{*target, joined, 0};
-        History::compactRasterChange(change);
         transaction.deltas.append(RemoveLayer{*source, sourceIndex});
-        transaction.deltas.append(std::move(change));
+        transaction.deltas.append(std::move(*change));
     } else if (plan.kind == PaintPlan::NewPaintLayer) {
         const auto bounds = snapOutward(source->renderRect(), imageDpr);
         const auto pixels = bakeRange(sourceIndex, sourceIndex + 1, bounds);
@@ -1447,13 +1480,56 @@ static std::optional<int> insertedNumber(const HistoryTransaction &transaction)
     return std::nullopt;
 }
 
-static std::optional<QMatrix4x4> transformAfterTraversal(const History &history, const HistoryItem::shared_ptr &item, const QMatrix4x4 &base)
+bool AnnotationDocumentPrivate::stepHistory(bool backward)
 {
-    if (!item || !std::get<Traits::Meta::Transform::Opt>(item->traits())) {
-        return std::nullopt;
+    const auto *transaction = backward ? history.undoTransaction() : history.redoTransaction();
+    if (!transaction) {
+        return false;
     }
-    const auto latest = history.lastTransformItem();
-    return latest ? std::get<Traits::Meta::Transform::Opt>(latest->traits())->matrix : base;
+    const auto item = transaction->item;
+    const auto number = insertedNumber(*transaction);
+    const bool wasModified = history.isModified();
+
+    // The canvas the step leads to is allocated before history moves, so a failure leaves both
+    // as they were; once history has moved there is nothing left that can fail.
+    const auto canvas = history.canvasAfterStep(backward);
+    std::optional<QMatrix4x4> newTransform;
+    if (item && std::get<Traits::Meta::Transform::Opt>(item->traits())) {
+        const auto latest = history.lastTransformItem(history.undoDepth() + (backward ? -1 : 1));
+        newTransform = latest ? std::get<Traits::Meta::Transform::Opt>(latest->traits())->matrix : historyBaseTransform;
+    }
+    const bool canvasChanges = canvas != canvasState() || (newTransform && *newTransform != transform);
+    std::optional<PreparedCanvas> prepared;
+    if (canvasChanges && !canvas.rect.isEmpty()) {
+        prepared = prepareCanvas(canvas);
+        if (!prepared) {
+            return false;
+        }
+    }
+    if (!(backward ? history.undo() : history.redo())) {
+        return false;
+    }
+    if (prepared) {
+        applyCanvas(std::move(*prepared), newTransform);
+    } else if (canvasChanges) {
+        // Back to before the first content: there is no canvas to allocate.
+        canvasBackground = canvas.background;
+        imageDpr = canvas.dpr;
+        resetCanvas();
+    }
+    ++backdropRevision;
+    repaintAfterEdit(AnnotationDocument::RepaintType::Annotations);
+    restoreHistorySelection();
+    if (number) {
+        tool->setNumber(backward ? *number : *number + 1);
+    }
+    Q_EMIT q->undoStackDepthChanged();
+    Q_EMIT q->redoStackDepthChanged();
+    Q_EMIT q->layerLocksChanged();
+    if (wasModified != history.isModified()) {
+        Q_EMIT q->modifiedChanged();
+    }
+    return true;
 }
 
 void AnnotationDocument::undo()
@@ -1479,32 +1555,7 @@ void AnnotationDocument::undo()
     if (!d->discardPendingScaffolding()) {
         return;
     }
-    const auto *transaction = d->history.undoTransaction();
-    if (!transaction) {
-        return;
-    }
-    const auto item = transaction->item;
-    const auto number = insertedNumber(*transaction);
-    const bool wasModified = d->history.isModified();
-    if (!d->history.undo()) {
-        return;
-    }
-    if (!d->syncCanvasToHistory(transformAfterTraversal(d->history, item, d->historyBaseTransform))) {
-        d->history.redo();
-        return;
-    }
-    ++d->backdropRevision;
-    d->repaintAfterEdit(RepaintType::Annotations);
-    d->restoreHistorySelection();
-    if (number) {
-        d->tool->setNumber(*number);
-    }
-    Q_EMIT undoStackDepthChanged();
-    Q_EMIT redoStackDepthChanged();
-    Q_EMIT layerLocksChanged();
-    if (wasModified != d->history.isModified()) {
-        Q_EMIT modifiedChanged();
-    }
+    d->stepHistory(true);
 }
 
 void AnnotationDocument::redo()
@@ -1518,32 +1569,7 @@ void AnnotationDocument::redo()
     if (!d->discardPendingScaffolding()) {
         return;
     }
-    const auto *transaction = d->history.redoTransaction();
-    if (!transaction) {
-        return;
-    }
-    const auto item = transaction->item;
-    const auto number = insertedNumber(*transaction);
-    const bool wasModified = d->history.isModified();
-    if (!d->history.redo()) {
-        return;
-    }
-    if (!d->syncCanvasToHistory(transformAfterTraversal(d->history, item, d->historyBaseTransform))) {
-        d->history.undo();
-        return;
-    }
-    ++d->backdropRevision;
-    d->repaintAfterEdit(RepaintType::Annotations);
-    d->restoreHistorySelection();
-    if (number) {
-        d->tool->setNumber(*number + 1);
-    }
-    Q_EMIT undoStackDepthChanged();
-    Q_EMIT redoStackDepthChanged();
-    Q_EMIT layerLocksChanged();
-    if (wasModified != d->history.isModified()) {
-        Q_EMIT modifiedChanged();
-    }
+    d->stepHistory(false);
 }
 
 bool isAnyOfToolType(AnnotationTool::Tool type, auto... args)
@@ -1672,7 +1698,9 @@ void AnnotationDocument::beginItem(const QPointF &point)
     Traits::initOptTuple(temp.traits());
 
     auto newItem = std::make_shared<HistoryItem>(std::move(temp));
-    const auto begun = d->beginPendingLayer(newItem, plan);
+    // Text is joined only once its editing ends, and only if it still can be; until then it is
+    // an ordinary object on top, so a refused join leaves it where any new object would be.
+    const auto begun = d->beginPendingLayer(newItem, toolType == TextTool ? AnnotationDocumentPrivate::PaintPlan{} : plan);
     if (!begun) {
         // Nothing was registered. Arming the gesture anyway would point continueItem() and
         // finishItem() at whatever layer is pending, and select an item that does not exist.
@@ -1918,12 +1946,44 @@ static bool rasterPixelsAt(const HistoryItem &item, const QRectF &rect)
     const auto toPixels = toCanvas.inverted();
     const QRect area = toPixels.mapRect(probe).toAlignedRect().intersected(pixels.rect());
     // Under a rotation or shear the bounding box of the mapped probe takes in pixels the probe
-    // never touches, so a pixel then counts only when its centre lies inside the probe itself.
+    // never touches, so a pixel then counts only when its square overlaps the probe's footprint,
+    // a convex quad. Separating axes: the box already overlaps on x and y, which leaves the
+    // quad's own edge normals.
     const bool skewed = toPixels.type() > QTransform::TxScale && !rect.isNull();
-    const QPolygonF footprint = skewed ? toPixels.map(QPolygonF(probe)) : QPolygonF();
+    struct Axis {
+        QPointF normal;
+        qreal min;
+        qreal max;
+    };
+    QVarLengthArray<Axis, 4> axes;
+    if (skewed) {
+        const QPolygonF footprint = toPixels.map(QPolygonF(probe));
+        const auto corners = footprint.size() == 5 ? 4 : footprint.size();
+        for (qsizetype edge = 0; edge < corners; ++edge) {
+            const QPointF along = footprint[(edge + 1) % corners] - footprint[edge];
+            Axis axis{QPointF(-along.y(), along.x()), std::numeric_limits<qreal>::max(), std::numeric_limits<qreal>::lowest()};
+            for (qsizetype corner = 0; corner < corners; ++corner) {
+                const qreal projected = QPointF::dotProduct(axis.normal, footprint[corner]);
+                axis.min = std::min(axis.min, projected);
+                axis.max = std::max(axis.max, projected);
+            }
+            axes.append(axis);
+        }
+    }
+    const auto overlapsFootprint = [&axes](int x, int y) {
+        for (const auto &axis : axes) {
+            const qreal origin = QPointF::dotProduct(axis.normal, QPointF(x, y));
+            const qreal min = origin + std::min<qreal>(0, axis.normal.x()) + std::min<qreal>(0, axis.normal.y());
+            const qreal max = origin + std::max<qreal>(0, axis.normal.x()) + std::max<qreal>(0, axis.normal.y());
+            if (max <= axis.min || min >= axis.max) {
+                return false;
+            }
+        }
+        return true;
+    };
     for (int y = area.top(); y <= area.bottom(); ++y) {
         for (int x = area.left(); x <= area.right(); ++x) {
-            if (qAlpha(pixels.pixel(x, y)) > 0 && (!skewed || footprint.containsPoint(QPointF(x + 0.5, y + 0.5), Qt::OddEvenFill))) {
+            if (qAlpha(pixels.pixel(x, y)) > 0 && overlapsFootprint(x, y)) {
                 return true;
             }
         }

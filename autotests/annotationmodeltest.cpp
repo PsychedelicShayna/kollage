@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "../src/annotations/annotationdocument.h"
+#include "../src/annotations/annotationdocument_p.h"
 #include "../src/annotations/annotationviewport.h"
 #include "../src/annotations/history.h"
 #include "../src/annotations/utils.h"
@@ -52,7 +53,9 @@ private Q_SLOTS:
     void flattenedHighlightersKeepTheBackdropBelowThem();
     void paintAccumulatesAcrossGestures();
     void paintPreviewAndUndoFollowTheTarget();
+    void shortStrokesOnLargeLayer_data();
     void shortStrokesOnLargeLayer();
+    void enlargedRotatedRasterIsPickable();
     void lostReleaseUsesTheSamePaintPolicy();
     void canvasChangesAreAtomic();
     void selectionAndLockHistory();
@@ -1182,19 +1185,35 @@ static void paintStroke(AnnotationDocument &document, int y)
     document.finishItem();
 }
 
-// The process's resident memory in KiB, or 0 where /proc is not available.
-static qint64 residentKiB()
+// A rotated raster stays pickable everywhere it is visibly painted, also where a probe misses
+// every source pixel's centre: a 2×2 raster enlarged 16× and turned 45°, probed at its centre,
+// where four enlarged pixels meet.
+void AnnotationModelTest::enlargedRotatedRasterIsPickable()
 {
-    QFile status(QStringLiteral("/proc/self/status"));
-    if (!status.open(QIODevice::ReadOnly)) {
-        return 0;
-    }
-    for (const auto &line : status.readAll().split('\n')) {
-        if (line.startsWith("VmRSS:")) {
-            return line.mid(6).trimmed().split(' ').value(0).toLongLong();
-        }
-    }
-    return 0;
+    AnnotationDocument document;
+    QImage base(240, 240, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+    document.setBaseImage(base);
+    document.tool()->setType(AnnotationTool::RectangleTool);
+    document.tool()->setShadow(false);
+    const auto square = drawRectangle(document, {119, 119, 2, 2}, Qt::red);
+    document.rasterizeLayer(square);
+    document.selectLayer(square);
+    QVERIFY(document.beginSelectionTransform());
+    QMatrix4x4 grow;
+    grow.scale(16, 16);
+    document.applySelectionTransform(grow);
+    QMatrix4x4 turn;
+    turn.rotate(45, 0, 0, 1);
+    document.applySelectionTransform(turn);
+    document.commitSelectionTransform();
+    QCOMPARE(document.renderToImage().pixelColor(120, 120), QColor(Qt::red));
+    document.deselectItem();
+    QVERIFY(document.itemsAt({116, 116, 8, 8}).contains(square));
+    document.selectItems({118, 118, 4, 4});
+    QCOMPARE(document.selectedLayerIds(), QVariantList{QVariant::fromValue(square)});
+    // Clear of the turned square, the probe still finds nothing.
+    QVERIFY(!document.itemsAt({126, 98, 4, 4}).contains(square));
 }
 
 void AnnotationModelTest::paintPreviewAndUndoFollowTheTarget()
@@ -1243,10 +1262,20 @@ void AnnotationModelTest::paintPreviewAndUndoFollowTheTarget()
     QCOMPARE(document.renderToImage().pixelColor(12, 22), QColor(Qt::red));
 }
 
+void AnnotationModelTest::shortStrokesOnLargeLayer_data()
+{
+    QTest::addColumn<qreal>("dpr");
+    QTest::newRow("1x") << 1.0;
+    QTest::newRow("2x") << 2.0;
+    QTest::newRow("1.5x") << 1.5;
+}
+
 void AnnotationModelTest::shortStrokesOnLargeLayer()
 {
+    QFETCH(qreal, dpr);
     AnnotationDocument document;
-    QImage base(1024, 480, QImage::Format_ARGB32_Premultiplied);
+    QImage base(QSize(1024, 480) * dpr, QImage::Format_ARGB32_Premultiplied);
+    base.setDevicePixelRatio(dpr);
     base.fill(Qt::white);
     document.setBaseImage(base);
     const auto id = document.layerModel()->index(0).data(LayerModel::LayerIdRole).toULongLong();
@@ -1258,23 +1287,40 @@ void AnnotationModelTest::shortStrokesOnLargeLayer()
     const auto initial = document.renderToImage();
     const auto depth = document.undoStackDepth();
     constexpr int count = 64;
-    // The first stroke turns the screenshot into a paint layer, a whole new raster; after that
-    // each short stroke may keep only its own pixels in history, not another copy of the layer
-    // (almost 2 MiB here, so roughly 120 MiB for the rest of the strokes).
+    const auto at = [dpr](int y) {
+        return (QPointF(10, y) * dpr).toPoint();
+    };
+    // The first stroke turns the screenshot into a paint layer, a whole new raster.
     paintStroke(document, 6);
-    const auto rssBefore = residentKiB();
+    const auto afterFirst = document.renderToImage();
     for (int i = 1; i < count; ++i) {
         paintStroke(document, 6 + i * 7);
-    }
-    const auto rssAfter = residentKiB();
-    if (rssBefore > 0 && rssAfter > 0) {
-        QVERIFY2(rssAfter - rssBefore < 32 * 1024, qPrintable(QStringLiteral("history grew by %1 KiB").arg(rssAfter - rssBefore)));
     }
     QCOMPARE(document.layerCount(), 1);
     QCOMPARE(document.undoStackDepth(), depth + count);
     const auto result = document.renderToImage();
-    for (int i = 0; i < count; ++i) {
-        QCOMPARE(result.pixelColor(10, 6 + i * 7), QColor(Qt::red));
+    for (int i = count - 1; i >= 0; --i) {
+        QCOMPARE(result.pixelColor(at(6 + i * 7)), QColor(Qt::red));
+        if (i == 0) {
+            // Every patch has been undone; what is left is exactly the first stroke.
+            QCOMPARE(document.renderToImage(), afterFirst);
+        } else {
+            // Each later stroke keeps only its own pixels, before and after, in history: no
+            // copy of the layer (almost 2 MiB at 1x).
+            const auto *transaction = document.d->history.undoTransaction();
+            QVERIFY(transaction);
+            const AutoJoinLayer *join = nullptr;
+            for (const auto &delta : transaction->deltas) {
+                if (const auto *candidate = std::get_if<AutoJoinLayer>(&delta)) {
+                    join = candidate;
+                }
+            }
+            QVERIFY(join && join->patch);
+            QVERIFY(std::get<Traits::Image::Opt>(join->before.traits())->pixels.isNull());
+            QVERIFY(std::get<Traits::Image::Opt>(join->after.traits())->pixels.isNull());
+            const auto bytes = join->patch->beforePixels.sizeInBytes() + join->patch->afterPixels.sizeInBytes();
+            QVERIFY2(bytes < 16 * 1024 * dpr * dpr, qPrintable(QStringLiteral("a stroke keeps %1 bytes").arg(bytes)));
+        }
         document.undo();
     }
     QCOMPARE(document.renderToImage(), initial);
@@ -2464,16 +2510,22 @@ void AnnotationModelTest::textAutoJoinBeforeRelease()
 void AnnotationModelTest::lockedTextIsNeverJoined()
 {
     // Auto-join burns text in when its editing ends. A lock set while it was being edited
-    // wins: the text stays a text layer, whether a paint layer was waiting for it or not.
+    // wins: the text stays a text layer, whether a paint layer was waiting for it or not, and
+    // stays on top even when the paint layer waiting for it lies under another object.
     using Setter = void (AnnotationDocument::*)(LayerId, bool);
+    enum Target { NoPaintLayer, PaintLayer, CoveredPaintLayer };
     for (const Setter lock : {&AnnotationDocument::setContentLocked, &AnnotationDocument::setLayerLocked}) {
-        for (const bool withPaintLayer : {true, false}) {
+        for (const Target target : {NoPaintLayer, PaintLayer, CoveredPaintLayer}) {
             AnnotationDocument document;
             document.setBaseImage(filledImage({48, 48}, Qt::white));
-            document.setAutoJoinEnabled(true);
-            if (withPaintLayer) {
-                document.createRasterLayer();
+            if (target != NoPaintLayer) {
+                const auto paint = document.createRasterLayer();
+                if (target == CoveredPaintLayer) {
+                    drawRectangle(document, {30, 30, 10, 10}, Qt::blue);
+                    document.selectLayer(paint);
+                }
             }
+            document.setAutoJoinEnabled(true);
             document.tool()->setType(AnnotationTool::TextTool);
             document.beginItem({8, 8});
             document.selectedItemWrapper()->setText(QStringLiteral("Hi"));

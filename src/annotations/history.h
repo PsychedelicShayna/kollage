@@ -9,6 +9,10 @@
 
 using HistoryItem = LayerRecord;
 
+// Copy src's pixels from `from` into dst at `to`, clipped to both images. Both must be 32-bit
+// images of one format; rows are copied as they are, so the copy is exact.
+void copyRasterPixels(QImage &dst, QPoint to, const QImage &src, const QRect &from);
+
 class KOLLAGE_EXPORT History
 {
 public:
@@ -22,7 +26,10 @@ public:
     HistoryItem::shared_ptr currentItem() const;
     HistoryItem::shared_ptr nextItem() const;
     HistoryItem::shared_ptr lastCropItem() const;
-    HistoryItem::shared_ptr lastTransformItem() const;
+    // The latest transform among the first `end` transactions; by default, those up to the cursor.
+    HistoryItem::shared_ptr lastTransformItem(qsizetype end = -1) const;
+    // The canvas history will hold after one undo (backward) or redo, worked out without stepping.
+    CanvasState canvasAfterStep(bool backward) const;
 
     const LayerStore &layerStore() const;
     LayerStore &layerStore();
@@ -45,9 +52,6 @@ public:
     ListsChangedResult removeLayer(LayerId id);
     ListsChangedResult reorderLayer(LayerId id, qsizetype index);
     ListsChangedResult commit(HistoryTransaction transaction);
-    // Replace the whole rasters in a raster change by the pixels it changed (AutoJoinLayer::Patch)
-    // when both rasters lie on one pixel grid. Leaves the change as it is otherwise.
-    static void compactRasterChange(AutoJoinLayer &change);
     // Remove the pending layer, if any. Never touches recorded history.
     HistoryItem::shared_ptr discardPending();
     bool undo();

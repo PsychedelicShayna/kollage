@@ -22,9 +22,46 @@ bool finalizesPendingLayer(const HistoryTransaction &transaction, LayerId pendin
     });
 }
 
-// Copy src's pixels from `requested` into dst at `to`, clipped to both images. Both are 32-bit
-// images of the same format, so rows are copied as they are, exactly.
-void copyPixels(QImage &dst, QPoint to, const QImage &src, const QRect &requested)
+// The target layer as a patched AutoJoinLayer leaves it. On the first application the change
+// still carries the raster it was made with; on later steps the raster is rebuilt from the live
+// layer's pixels and the patch.
+std::optional<LayerRecord> patchedLayer(const AutoJoinLayer &change, const LayerRecord &current, bool forward)
+{
+    const auto &patch = *change.patch;
+    const auto &image = std::get<Traits::Image::Opt>(current.traits());
+    if (!image || image->pixels.size() != (forward ? patch.beforeSize : patch.afterSize)) {
+        return std::nullopt;
+    }
+    if (forward) {
+        if (const auto &made = std::get<Traits::Image::Opt>(change.after.traits()); made && !made->pixels.isNull()) {
+            return change.after;
+        }
+    }
+    const auto &source = image->pixels;
+    QImage pixels;
+    if (forward) {
+        pixels = QImage(patch.afterSize, source.format());
+        if (pixels.isNull()) {
+            return std::nullopt;
+        }
+        pixels.fill(Qt::transparent);
+        copyRasterPixels(pixels, patch.offset, source, source.rect());
+        copyRasterPixels(pixels, patch.rect.topLeft(), patch.afterPixels, patch.afterPixels.rect());
+    } else {
+        pixels = source.copy(QRect(patch.offset, patch.beforeSize));
+        if (pixels.isNull()) {
+            return std::nullopt;
+        }
+        copyRasterPixels(pixels, patch.rect.topLeft() - patch.offset, patch.beforePixels, patch.beforePixels.rect());
+    }
+    pixels.setDevicePixelRatio(source.devicePixelRatio());
+    LayerRecord result = forward ? change.after : change.before;
+    std::get<Traits::Image::Opt>(result.traits())->pixels = pixels;
+    return result;
+}
+}
+
+void copyRasterPixels(QImage &dst, QPoint to, const QImage &src, const QRect &requested)
 {
     const QRect from = requested.intersected(src.rect());
     const QRect target(to + (from.topLeft() - requested.topLeft()), from.size());
@@ -37,109 +74,6 @@ void copyPixels(QImage &dst, QPoint to, const QImage &src, const QRect &requeste
     for (int row = 0; row < clipped.height(); ++row) {
         std::memcpy(dst.scanLine(clipped.top() + row) + qsizetype(clipped.left()) * 4, src.constScanLine(source.y() + row) + qsizetype(source.x()) * 4, bytes);
     }
-}
-
-// The target layer as a patched AutoJoinLayer leaves it, rebuilt from the live layer's pixels.
-std::optional<LayerRecord> patchedLayer(const AutoJoinLayer &change, const LayerRecord &current, bool forward)
-{
-    const auto &patch = *change.patch;
-    const auto &image = std::get<Traits::Image::Opt>(current.traits());
-    if (!image || image->pixels.size() != (forward ? patch.beforeSize : patch.afterSize)) {
-        return std::nullopt;
-    }
-    const auto &source = image->pixels;
-    QImage pixels;
-    if (forward) {
-        pixels = QImage(patch.afterSize, source.format());
-        if (pixels.isNull()) {
-            return std::nullopt;
-        }
-        pixels.fill(Qt::transparent);
-        copyPixels(pixels, patch.offset, source, source.rect());
-        copyPixels(pixels, patch.rect.topLeft(), patch.afterPixels, patch.afterPixels.rect());
-    } else {
-        pixels = source.copy(QRect(patch.offset, patch.beforeSize));
-        if (pixels.isNull()) {
-            return std::nullopt;
-        }
-        copyPixels(pixels, patch.rect.topLeft() - patch.offset, patch.beforePixels, patch.beforePixels.rect());
-    }
-    pixels.setDevicePixelRatio(source.devicePixelRatio());
-    LayerRecord result = forward ? change.after : change.before;
-    std::get<Traits::Image::Opt>(result.traits())->pixels = pixels;
-    return result;
-}
-}
-
-// The rectangle a raster occupies, when its geometry is exactly that axis-aligned rectangle.
-static std::optional<QRectF> rasterRect(const LayerRecord &layer)
-{
-    const auto &geometry = std::get<Traits::Geometry::Opt>(layer.traits());
-    if (!geometry) {
-        return std::nullopt;
-    }
-    const auto rect = geometry->path.boundingRect();
-    QPainterPath plain;
-    plain.addRect(rect);
-    return geometry->path == plain ? std::optional{rect} : std::nullopt;
-}
-
-void History::compactRasterChange(AutoJoinLayer &change)
-{
-    auto &beforeImage = std::get<Traits::Image::Opt>(change.before.traits());
-    auto &afterImage = std::get<Traits::Image::Opt>(change.after.traits());
-    const auto beforeRect = rasterRect(change.before);
-    const auto afterRect = rasterRect(change.after);
-    if (change.patch || !beforeImage || !afterImage || !beforeRect || !afterRect) {
-        return;
-    }
-    const QImage &old = beforeImage->pixels;
-    const QImage &now = afterImage->pixels;
-    if (old.isNull() || now.isNull() || old.format() != now.format() || now.depth() != 32 || old.devicePixelRatio() != now.devicePixelRatio()) {
-        return;
-    }
-    // Both rasters must share one pixel grid, the old one inside the new one.
-    const qreal ratio = now.devicePixelRatio();
-    const QPointF exactOffset = (beforeRect->topLeft() - afterRect->topLeft()) * ratio;
-    const QPoint offset = exactOffset.toPoint();
-    if (std::abs(exactOffset.x() - offset.x()) > 1e-6 || std::abs(exactOffset.y() - offset.y()) > 1e-6 //
-        || !now.rect().contains(QRect(offset, old.size()))) {
-        return;
-    }
-    QRect changed;
-    for (int y = 0; y < now.height(); ++y) {
-        const auto *row = reinterpret_cast<const quint32 *>(now.constScanLine(y));
-        const int oldY = y - offset.y();
-        const auto *oldRow = oldY >= 0 && oldY < old.height() ? reinterpret_cast<const quint32 *>(old.constScanLine(oldY)) : nullptr;
-        int first = -1;
-        int last = -1;
-        for (int x = 0; x < now.width(); ++x) {
-            const int oldX = x - offset.x();
-            const quint32 previous = oldRow && oldX >= 0 && oldX < old.width() ? oldRow[oldX] : 0;
-            if (row[x] != previous) {
-                if (first < 0) {
-                    first = x;
-                }
-                last = x;
-            }
-        }
-        if (first >= 0) {
-            changed |= QRect(first, y, last - first + 1, 1);
-        }
-    }
-    AutoJoinLayer::Patch patch{old.size(), now.size(), offset, changed, {}, {}};
-    if (!changed.isEmpty()) {
-        patch.beforePixels = QImage(changed.size(), now.format());
-        patch.afterPixels = now.copy(changed);
-        if (patch.beforePixels.isNull() || patch.afterPixels.isNull()) {
-            return;
-        }
-        patch.beforePixels.fill(Qt::transparent);
-        copyPixels(patch.beforePixels, offset - changed.topLeft(), old, old.rect());
-    }
-    change.patch = std::move(patch);
-    beforeImage->pixels = QImage();
-    afterImage->pixels = QImage();
 }
 
 qsizetype History::undoDepth() const
@@ -172,15 +106,32 @@ HistoryItem::shared_ptr History::lastCropItem() const
     return nullptr;
 }
 
-HistoryItem::shared_ptr History::lastTransformItem() const
+HistoryItem::shared_ptr History::lastTransformItem(qsizetype end) const
 {
-    for (qsizetype index = m_cursor; index > 0; --index) {
+    for (qsizetype index = end < 0 ? m_cursor : std::min(end, m_transactions.size()); index > 0; --index) {
         const auto &item = m_transactions[index - 1].item;
         if (item && std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value()) {
             return item;
         }
     }
     return nullptr;
+}
+
+CanvasState History::canvasAfterStep(bool backward) const
+{
+    CanvasState canvas = m_canvas;
+    const auto *transaction = backward ? undoTransaction() : redoTransaction();
+    if (!transaction) {
+        return canvas;
+    }
+    const auto &deltas = transaction->deltas;
+    for (qsizetype step = 0; step < deltas.size(); ++step) {
+        const auto &delta = deltas[backward ? deltas.size() - 1 - step : step];
+        if (const auto *resize = std::get_if<ResizeCanvas>(&delta)) {
+            canvas = backward ? resize->before : resize->after;
+        }
+    }
+    return canvas;
 }
 
 const LayerStore &History::layerStore() const
@@ -351,6 +302,15 @@ History::ListsChangedResult History::commit(HistoryTransaction transaction)
         m_selection = *transaction.selectionAfter;
     }
     dropRedo();
+    // A patched raster change carried its finished raster only for this first application; the
+    // live layer holds it now, and later steps rebuild it from the patch.
+    for (auto &delta : transaction.deltas) {
+        if (auto *join = std::get_if<AutoJoinLayer>(&delta); join && join->patch) {
+            if (auto &image = std::get<Traits::Image::Opt>(join->after.traits())) {
+                image->pixels = QImage();
+            }
+        }
+    }
     if (transaction.item && transaction.item->id != 0) {
         if (const auto current = m_layers.find(transaction.item->id)) {
             transaction.item = current;
