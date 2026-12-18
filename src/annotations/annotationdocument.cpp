@@ -17,7 +17,6 @@
 #include <QScreen>
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <memory>
 #include <source_location>
 
@@ -681,8 +680,56 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         const auto &highlight = std::get<Traits::Highlight::Opt>(rendered->traits());
         painter->setCompositionMode(highlight ? highlight->compositionMode : QPainter::CompositionMode_SourceOver);
 
+        const auto &geometry = std::get<Traits::Geometry::Opt>(rendered->traits());
+        auto &fillOpt = std::get<Traits::Fill::Opt>(rendered->traits());
         const auto &shadow = std::get<Traits::Shadow::Opt>(rendered->traits());
-        if (shadow && shadow->enabled) {
+        const auto &stroke = std::get<Traits::Stroke::Opt>(rendered->traits());
+        const auto &text = std::get<Traits::Text::Opt>(rendered->traits());
+        const auto drawForeground = [&](QPainter *target) {
+            if (stroke) {
+                target->setBrush(stroke->pen.brush());
+                target->drawPath(stroke->path);
+            }
+            if (text) {
+                target->save();
+                target->setBrush(Qt::NoBrush);
+                target->setPen(text->brush.color());
+                target->setFont(text->font);
+                target->setTransform(text->transform, true);
+                Traits::drawText(target, *text);
+                target->restore();
+            }
+        };
+        // Composite an ordinary multi-pass shape once, both live and when baking a
+        // join. Rounding shadow, fill and stroke separately against a screenshot
+        // can produce a colour no 8-bit raster can reproduce at the same alpha.
+        // Effects and highlighters must still see their actual backdrop.
+        const bool brush = fillOpt && fillOpt->index() == Traits::Fill::Brush;
+        const bool hasShadow = shadow && shadow->enabled;
+        if (!highlight && !std::get<Traits::Image::Opt>(rendered->traits()) && (!fillOpt || brush)
+            && (hasShadow || (brush && (stroke || text)) || (stroke && text))
+            && renderTransform.toTransform().type() <= QTransform::TxTranslate) {
+            const auto bounds = snapOutward(visual->rect.intersected(region.boundingRect()), imageDpr);
+            auto layer = defaultImage((bounds.size() * imageDpr).toSize(), imageDpr);
+            if (!layer.isNull()) {
+                QPainter shape(&layer);
+                shape.translate(-bounds.topLeft());
+                shape.setRenderHints({QPainter::Antialiasing, QPainter::TextAntialiasing, QPainter::SmoothPixmapTransform});
+                shape.setPen(Qt::NoPen);
+                if (hasShadow) {
+                    shape.drawImage(visual->rect.topLeft(), Utils::shapeShadow(rendered->traits(), imageDpr));
+                }
+                if (brush) {
+                    shape.setBrush(std::get<Traits::Fill::Brush>(*fillOpt));
+                    shape.drawPath(geometry->path);
+                }
+                drawForeground(&shape);
+                shape.end();
+                painter->drawImage(bounds.topLeft(), layer);
+                continue;
+            }
+        }
+        if (hasShadow) {
             painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
             const auto shadowImage = Utils::shapeShadow(rendered->traits(), imageDpr);
             if (!shadowImage.isNull()) {
@@ -693,7 +740,6 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         // The effect cache is valid for one backdrop: the document revision, the layer's place in
         // the stack and whether previews take part all decide what lies underneath it.
         const quint64 effectKey = (backdropRevision << 20) ^ (quint64(index) << 1) ^ quint64(committed);
-        const auto &geometry = std::get<Traits::Geometry::Opt>(rendered->traits());
         if (const auto &image = std::get<Traits::Image::Opt>(rendered->traits())) {
             auto target = geometry->path.toFillPolygon();
             if (target.size() == 5 && target.front() == target.back()) {
@@ -716,7 +762,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
                 painter->restore();
             }
         }
-        if (auto &fillOpt = std::get<Traits::Fill::Opt>(rendered->traits())) {
+        if (fillOpt) {
             auto &fill = fillOpt.value();
             switch (fill.index()) {
             case Traits::Fill::Brush:
@@ -753,19 +799,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
                 break;
             }
         }
-        if (const auto &stroke = std::get<Traits::Stroke::Opt>(rendered->traits())) {
-            painter->setBrush(stroke->pen.brush());
-            painter->drawPath(stroke->path);
-        }
-        if (const auto &text = std::get<Traits::Text::Opt>(rendered->traits())) {
-            painter->save();
-            painter->setBrush(Qt::NoBrush);
-            painter->setPen(text->brush.color());
-            painter->setFont(text->font);
-            painter->setTransform(text->transform, true);
-            Traits::drawText(painter, *text);
-            painter->restore();
-        }
+        drawForeground(painter);
     }
 }
 
@@ -1316,31 +1350,20 @@ void AnnotationDocumentPrivate::matchDirectComposition(QImage &pixels, qsizetype
     // flattened layer composites once, so at antialiased edges it can land a level away from what
     // the separate layers showed. Comparing both over the pixels currently below the span recovers
     // those levels. The raster's alpha is never changed, so it stays transparent wherever it was
-    // and covers exactly as much as before; a pixel that would need more than a level, a different
-    // alpha or an invalid premultiplied value is left as baked.
+    // and covers exactly as much as before. Only corrections representable at that alpha are safe.
     const auto placement = renderTransform.toTransform();
     const auto onPixelGrid = [this](qreal value) {
         return std::abs(value * imageDpr - std::round(value * imageDpr)) < 1e-6;
     };
-    // With nothing below the span, the flattened layer was baked onto exactly what it lands on.
+    // A bottom span has no lower annotation pixels to match. Don't tune it to a canvas colour.
     if (first <= 0 || placement.type() > QTransform::TxTranslate || !onPixelGrid(placement.dx()) || !onPixelGrid(placement.dy())) {
         return;
     }
-    // A highlighter above the span seeds its footprint with the canvas before any layer is painted,
-    // so where one overlaps, the pixels under the span are not the ones compared here.
-    const auto &layers = history.layerStore().layers();
-    for (auto index = end; index < layers.size(); ++index) {
-        if (!layers[index]->hidden && std::get<Traits::Highlight::Opt>(layers[index]->traits()) && layers[index]->renderRect().intersects(bounds)) {
-            return;
-        }
-    }
-    // The pixels under the span, which then receive the flattened layer; a copy receives the
-    // separate layers.
-    auto grouped = bakeRange(0, first, bounds);
-    if (grouped.isNull() || grouped.size() != pixels.size()) {
+    const auto lower = bakeRange(0, first, bounds);
+    if (lower.isNull() || lower.size() != pixels.size()) {
         return;
     }
-    auto direct = grouped.copy();
+    auto direct = lower.copy();
     if (direct.isNull()) {
         return;
     }
@@ -1348,33 +1371,30 @@ void AnnotationDocumentPrivate::matchDirectComposition(QImage &pixels, qsizetype
     painter.translate(-bounds.topLeft());
     paintAnnotations(&painter, bounds.toAlignedRect(), end, first);
     painter.end();
-    painter.begin(&grouped);
-    painter.drawImage(QPointF{0, 0}, pixels);
-    painter.end();
 
     // All three come from defaultImage(): premultiplied RGBA, one byte per channel in that order.
     for (int y = 0; y < pixels.height(); ++y) {
         const uchar *directRow = direct.constScanLine(y);
-        const uchar *groupedRow = grouped.constScanLine(y);
-        uchar *row = nullptr;
+        const uchar *below = lower.constScanLine(y);
+        uchar *row = pixels.scanLine(y);
         for (int x = 0; x < pixels.width() * 4; x += 4) {
-            if (std::memcmp(directRow + x, groupedRow + x, 4) == 0 || directRow[x + 3] != groupedRow[x + 3]) {
+            // Highlighter strokes seed the canvas before painting, and Pixelate and Blur
+            // sample a canvas-backed image. Only opaque lower pixels have the same colour
+            // in those paths and the transparent annotation buffer, now and on later edits.
+            const int alpha = row[x + 3];
+            if (!alpha || below[x + 3] != 255 || directRow[x + 3] != 255) {
                 continue;
             }
-            if (!row) {
-                row = pixels.scanLine(y);
-            }
-            int corrected[3];
-            bool representable = true;
-            for (int channel = 0; channel < 3 && representable; ++channel) {
-                const int delta = directRow[x + channel] - groupedRow[x + channel];
-                corrected[channel] = row[x + channel] + delta;
-                representable = std::abs(delta) <= 1 && corrected[channel] >= 0 && corrected[channel] <= row[x + 3];
-            }
-            if (representable) {
-                for (int channel = 0; channel < 3; ++channel) {
-                    row[x + channel] = uchar(corrected[channel]);
-                }
+            // Invert Qt's premultiplied SourceOver at fixed coverage:
+            // source = desired result - backdrop * (1 - source alpha).
+            const auto remainder = qPremultiply(qRgba(below[x], below[x + 1], below[x + 2], 255 - alpha));
+            const int red = directRow[x] - qRed(remainder);
+            const int green = directRow[x + 1] - qGreen(remainder);
+            const int blue = directRow[x + 2] - qBlue(remainder);
+            if (red >= 0 && red <= alpha && green >= 0 && green <= alpha && blue >= 0 && blue <= alpha) {
+                row[x] = uchar(red);
+                row[x + 1] = uchar(green);
+                row[x + 2] = uchar(blue);
             }
         }
     }
