@@ -17,9 +17,10 @@ makedepends=('cmake' 'ninja' 'extra-cmake-modules' 'git')
 # library, target and QML module so both can live on the same machine.
 options=('!strip')
 source=()
+_source_root=${KOLLAGE_SOURCE_DIR:-$startdir}
 
 pkgver() {
-    cd "$startdir"
+    cd "$_source_root"
     # The declared project version is authoritative; a bare tag can lag behind it and would
     # make a newer build look like a downgrade to pacman.
     local base
@@ -28,7 +29,7 @@ pkgver() {
 }
 
 build() {
-    cmake -S "$startdir" -B "$srcdir/build" -G Ninja \
+    cmake -S "$_source_root" -B "$srcdir/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/usr \
         -DBUILD_TESTING=ON
