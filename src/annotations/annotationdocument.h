@@ -55,12 +55,15 @@ class KOLLAGE_EXPORT AnnotationDocument : public QObject
     Q_PROPERTY(qulonglong primaryLayerId READ primaryLayerId NOTIFY selectionChanged)
     Q_PROPERTY(bool multipleSelection READ hasMultipleSelection NOTIFY selectionChanged)
     Q_PROPERTY(QRectF selectionBounds READ selectionBounds NOTIFY selectionGeometryChanged)
+    Q_PROPERTY(QRectF selectionGeometryBounds READ selectionGeometryBounds NOTIFY selectionGeometryChanged)
     Q_PROPERTY(QPainterPath selectionPath READ selectionPath NOTIFY selectionGeometryChanged)
     Q_PROPERTY(bool mergeSelectionEnabled READ canMergeSelection NOTIFY selectionChanged)
     Q_PROPERTY(QString mergeSelectionError READ mergeSelectionError NOTIFY selectionChanged)
     Q_PROPERTY(LayerModel *layerModel READ layerModel CONSTANT)
     Q_PROPERTY(bool autoJoinEnabled READ autoJoinEnabled WRITE setAutoJoinEnabled NOTIFY autoJoinEnabledChanged)
+    Q_PROPERTY(bool strokesAsLayers READ strokesAsLayers WRITE setStrokesAsLayers NOTIFY strokesAsLayersChanged)
     Q_PROPERTY(bool transformActive READ transformActive NOTIFY transformActiveChanged)
+    Q_PROPERTY(bool placementActive READ placementActive NOTIFY transformActiveChanged)
     Q_PROPERTY(int layerCount READ layerCount NOTIFY layerCountChanged)
 
     /*!
@@ -141,6 +144,14 @@ public:
     Q_DECLARE_FLAGS(RepaintTypes, RepaintType)
     Q_FLAG(RepaintType)
 
+    // Why a raster tool refused to paint into its target.
+    enum PaintRejection {
+        LayerHidden,
+        LayerContentLocked,
+        NoRasterLayer,
+    };
+    Q_ENUM(PaintRejection)
+
     explicit AnnotationDocument(QObject *parent = nullptr);
     ~AnnotationDocument();
 
@@ -167,16 +178,17 @@ public:
     // The canvas area filled with the canvas background colour, without any layers.
     QImage canvasBackgroundImage() const;
     /// Replace the document contents with the given image: the canvas is resized to fit it and
-    /// the image becomes the only layer. Cannot be undone.
-    void setBaseImage(const QImage &image);
+    /// the image becomes the only layer. Cannot be undone. A null image or a canvas that cannot
+    /// be allocated is rejected and leaves the document unchanged.
+    bool setBaseImage(const QImage &image);
     QColor canvasBackground() const;
     void setCanvasBackground(const QColor &background);
 
     /*!
-     * \qmlmethod void AnnotationDocument::setBaseImage(string path)
-     * Set the base image from the given file path.
+     * \qmlmethod bool AnnotationDocument::setBaseImage(string path)
+     * Set the base image from the given file path. Unreadable files are rejected.
      */
-    Q_INVOKABLE void setBaseImage(const QString &path);
+    Q_INVOKABLE bool setBaseImage(const QString &path);
 
     /*!
      * \qmlmethod void AnnotationDocument::setBaseImage(url localFile)
@@ -185,7 +197,7 @@ public:
      * We only support local files because QImage can only load directly from local files.
      * This overload exists so that we don't have to convert URLs into path strings.
      */
-    Q_INVOKABLE void setBaseImage(const QUrl &localFile);
+    Q_INVOKABLE bool setBaseImage(const QUrl &localFile);
 
     /*!
      * \qmlmethod void AnnotationDocument::cropCanvas(rect cropRect)
@@ -214,13 +226,13 @@ public:
 
     /*!
      * \qmlmethod void AnnotationDocument::clearAnnotations()
-     * Clear all annotations. Cannot be undone.
+     * Remove every layer except the base image. Cannot be undone.
      */
     Q_INVOKABLE void clearAnnotations();
 
     /*!
      * \qmlmethod void AnnotationDocument::clear()
-     * Clear all annotations and the image. Cannot be undone.
+     * Remove every layer and reset the canvas to empty. Cannot be undone.
      */
     Q_INVOKABLE void clear();
 
@@ -228,6 +240,7 @@ public:
     // This is lazily computed based on an internal paint region of areas needing to be repainted.
     QImage annotationsImage() const;
 
+    // The committed document. A cancelable transform or placement preview is not part of it.
     QImage renderToImage() const;
 
     /*!
@@ -236,7 +249,10 @@ public:
      */
     Q_INVOKABLE bool saveImage(const QString &path) const;
 
+    // Insert an image as a new layer and start a placement session on it: Enter (or any
+    // command that needs settled state) places it as one undo step, Esc removes it.
     LayerId insertImage(const QImage &image, const QRectF &targetRect);
+    Q_INVOKABLE LayerId insertImage(const QImage &image, const QPointF &topLeft);
     Q_INVOKABLE LayerId embedImage(const QImage &image, const QRectF &targetRect);
 
     // True when there is an item at the end of the undo stack and it is invalid.
@@ -244,10 +260,12 @@ public:
 
     /*!
      * \qmlmethod void AnnotationDocument::undo()
+     * During a placement, transform session or ordinary move, undo cancels that and nothing more.
      */
     Q_INVOKABLE void undo();
     /*!
      * void AnnotationDocument::redo()
+     * Does nothing while a placement, transform session, move or gesture is still open.
      */
     Q_INVOKABLE void redo();
 
@@ -259,6 +277,8 @@ public:
     int layerCount() const;
     bool autoJoinEnabled() const;
     void setAutoJoinEnabled(bool enabled);
+    bool strokesAsLayers() const;
+    void setStrokesAsLayers(bool enabled);
 
     // For managing an existing item
     /*!
@@ -271,6 +291,8 @@ public:
     Q_INVOKABLE void deselectItem();
     /*!
      * \qmlmethod void AnnotationDocument::deleteSelectedItem()
+     * Delete every selected, unlocked layer as one undo step. During a placement it removes the
+     * image being placed instead, as Esc would.
      */
     Q_INVOKABLE void deleteSelectedItem();
     Q_INVOKABLE void toggleItemSelection(const QRectF &rect);
@@ -281,6 +303,7 @@ public:
     Q_INVOKABLE bool beginSelectionTransform();
     Q_INVOKABLE void cancelSelectionTransform();
     bool transformActive() const;
+    bool placementActive() const;
     QVariantList selectedLayerIds() const;
     LayerId primaryLayerId() const;
     bool hasMultipleSelection() const;
@@ -304,6 +327,7 @@ public:
     Q_INVOKABLE bool isLayerLocked(LayerId id) const;
     Q_INVOKABLE bool isContentLocked(LayerId id) const;
     Q_INVOKABLE bool isPropertyLocked(LayerId id) const;
+    Q_INVOKABLE bool isLayerHidden(LayerId id) const;
     Q_INVOKABLE void setLayerHidden(LayerId id, bool hidden);
     Q_INVOKABLE void setLayerLocked(LayerId id, bool locked);
     Q_INVOKABLE void setContentLocked(LayerId id, bool locked);
@@ -314,12 +338,13 @@ Q_SIGNALS:
     void selectionGeometryChanged();
     void transformActiveChanged();
     void autoJoinEnabledChanged();
-    void autoJoinRejected(const QString &message);
+    void strokesAsLayersChanged();
     void undoStackDepthChanged();
     void layerLocksChanged();
     void layerCountChanged();
     void layerVisibilityChanged(LayerId id);
     void rasterizeRequired(LayerId id);
+    void paintRejected(LayerId id, AnnotationDocument::PaintRejection reason);
     void canvasBackgroundChanged();
     void layersAboutToReset();
     void layersReset();
@@ -337,6 +362,7 @@ private:
     friend class SelectedItemWrapperPrivate;
     friend class AnnotationViewport;
     friend class LayerModel;
+    friend class AnnotationModelTest; // Inspects what history keeps for a stroke.
 
     std::unique_ptr<AnnotationDocumentPrivate> d;
 };
@@ -368,6 +394,10 @@ class KOLLAGE_EXPORT SelectedItemWrapper : public QObject
     Q_PROPERTY(QPainterPath geometryPath READ geometryPath NOTIFY geometryPathChanged)
     Q_PROPERTY(QPainterPath mousePath READ mousePath NOTIFY mousePathChanged)
     Q_PROPERTY(QMatrix4x4 transform READ transform NOTIFY transformChanged)
+    // Authored text bounds and the authored-to-document transform, so an editor can overlay
+    // rotated or scaled text exactly.
+    Q_PROPERTY(QRectF textLayoutRect READ textLayoutRect NOTIFY geometryPathChanged)
+    Q_PROPERTY(QMatrix4x4 textTransform READ textTransform NOTIFY geometryPathChanged)
 
 public:
     SelectedItemWrapper(AnnotationDocument *document);
@@ -420,6 +450,8 @@ public:
     // The combination of all transforms applied directly to this item.
     // This is needed to know how much this item has changed.
     QMatrix4x4 transform() const;
+    QRectF textLayoutRect() const;
+    QMatrix4x4 textTransform() const;
 
 Q_SIGNALS:
     void strokeWidthChanged();

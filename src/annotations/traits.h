@@ -11,8 +11,10 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QTransform>
 #include <QUuid>
 
+#include <functional>
 #include <optional>
 #include <tuple>
 
@@ -85,8 +87,8 @@ QPainterPath minPath(const QPainterPath &path);
 // Get an arrow head for the given line and stroke width.
 QPainterPath arrowHead(const QLineF &mainLine, qreal strokeWidth);
 
-// Get the path based on the Text trait.
-QPainterPath createTextPath(const OptTuple &traits);
+// Build the document-space shape from the authored anchor and update Text::layoutRect.
+QPainterPath createTextPath(OptTuple &traits);
 
 // Get the stroke path based on the available traits.
 QPainterPath createStrokePath(const OptTuple &traits, const QPen *otherPen = nullptr);
@@ -223,18 +225,20 @@ public:
     qreal strength() const;
     void setStrength(qreal);
 
-    // Get an image that can be immediately used for rendering an image effect.
-    // `getImage` should be the function used to generate the original image with no effects.
-    // `rect` should be the section of the document you want to render over .
-    // `dpr` should be the devicePixelRatio of the original image.
-    QImage image(const std::function<QImage()> &getImage, const QRectF &rect, qreal dpr) const;
+    // `getImage` generates the unfiltered backdrop. `rect` is in logical backdrop
+    // coordinates, and `dpr` is its pixels per logical unit. Keep `backdropRevision`
+    // unchanged for changes to only the effect's geometry; change it for changes
+    // to backdrop pixels or to their coordinate mapping.
+    QImage image(const std::function<QImage()> &getImage, const QRectF &rect, qreal dpr, quint64 backdropRevision) const;
 
-    bool operator==(const Blur &other) const = default;
+    bool operator==(const Blur &other) const
+    {
+        return m_strength == other.m_strength;
+    }
 
 private:
-    // Setting as mutable means it can be mutated even when this is const
-    // or using a const member function.
-    mutable QImage m_backingStoreCache{};
+    mutable QImage m_backingStoreCache;
+    mutable quint64 m_backdropRevision = 0;
     qreal m_strength = 0;
 };
 
@@ -247,16 +251,17 @@ public:
     qreal strength() const;
     void setStrength(qreal);
 
-    // Get an image that can be immediately used for rendering an image effect.
-    // `getImage` should be the function used to generate the original image with no effects.
-    // `rect` should be the section of the document you want to render over .
-    // `dpr` should be the devicePixelRatio of the original image.
-    QImage image(const std::function<QImage()> &getImage, const QRectF &rect, qreal dpr) const;
+    // Same backdrop and revision contract as Blur::image.
+    QImage image(const std::function<QImage()> &getImage, const QRectF &rect, qreal dpr, quint64 backdropRevision) const;
 
-    bool operator==(const Pixelate &other) const = default;
+    bool operator==(const Pixelate &other) const
+    {
+        return m_strength == other.m_strength;
+    }
 
 private:
-    mutable QImage m_backingStoreCache{};
+    mutable QImage m_backingStoreCache;
+    mutable quint64 m_backdropRevision = 0;
     qreal m_strength = 0;
 };
 }
@@ -294,9 +299,11 @@ struct Text : public std::variant<QString, int> {
         NPos = std::variant_npos
     };
     int textFlags() const;
-    // Set Geometry::path to the bounding rect of this text.
     QBrush brush{Qt::NoBrush};
     QFont font{};
+    // Authored text bounds and the mapping from authored to current document coordinates.
+    QRectF layoutRect;
+    QTransform transform;
     QString text() const;
 };
 

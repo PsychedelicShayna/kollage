@@ -118,6 +118,7 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
     void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
@@ -125,5 +126,9 @@ protected:
     void itemChange(ItemChange, const ItemChangeData &) override;
 
 private:
+    QMatrix4x4 documentInputTransform() const;
+    void advancePointerGesture(const QPointF &position, const QPointF &scenePosition, Qt::KeyboardModifiers modifiers);
+    void finishPointerGesture();
+
     std::unique_ptr<AnnotationViewportPrivate> d;
 };

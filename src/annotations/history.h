@@ -9,6 +9,10 @@
 
 using HistoryItem = LayerRecord;
 
+// Copy src's pixels from `from` into dst at `to`, clipped to both images. Both must be 32-bit
+// images of one format; rows are copied as they are, so the copy is exact.
+void copyRasterPixels(QImage &dst, QPoint to, const QImage &src, const QRect &from);
+
 class KOLLAGE_EXPORT History
 {
 public:
@@ -17,17 +21,15 @@ public:
         bool redoListChanged = false;
     };
 
-    struct ItemReplacedResult {
-        HistoryItem::shared_ptr item;
-        bool redoListChanged = false;
-    };
-
     qsizetype undoDepth() const;
     qsizetype redoDepth() const;
     HistoryItem::shared_ptr currentItem() const;
     HistoryItem::shared_ptr nextItem() const;
     HistoryItem::shared_ptr lastCropItem() const;
-    HistoryItem::shared_ptr lastTransformItem() const;
+    // The latest transform among the first `end` transactions; by default, those up to the cursor.
+    HistoryItem::shared_ptr lastTransformItem(qsizetype end = -1) const;
+    // The canvas history will hold after one undo (backward) or redo, worked out without stepping.
+    CanvasState canvasAfterStep(bool backward) const;
 
     const LayerStore &layerStore() const;
     LayerStore &layerStore();
@@ -38,7 +40,11 @@ public:
     LayerId allocateLayerId();
 
     HistoryItem::shared_ptr beginLayer(const HistoryItem::shared_ptr &item);
-    ListsChangedResult finishPendingLayer();
+    // Record the pending layer as one transaction, optionally growing the canvas in the same step.
+    ListsChangedResult finishPendingLayer(const std::optional<CanvasState> &canvas = std::nullopt,
+                                          const std::optional<SelectionState> &selectionAfter = std::nullopt);
+    const HistoryTransaction *undoTransaction() const;
+    const HistoryTransaction *redoTransaction() const;
     HistoryItem::shared_ptr pendingItem() const;
 
     ListsChangedResult push(const HistoryItem::shared_ptr &item);
@@ -46,7 +52,8 @@ public:
     ListsChangedResult removeLayer(LayerId id);
     ListsChangedResult reorderLayer(LayerId id, qsizetype index);
     ListsChangedResult commit(HistoryTransaction transaction);
-    ItemReplacedResult pop();
+    // Remove the pending layer, if any. Never touches recorded history.
+    HistoryItem::shared_ptr discardPending();
     bool undo();
     bool redo();
     ListsChangedResult clearLists();

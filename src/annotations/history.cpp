@@ -7,6 +7,8 @@
 
 #include <QDebug>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 
 namespace
 {
@@ -19,6 +21,59 @@ bool finalizesPendingLayer(const HistoryTransaction &transaction, LayerId pendin
         return autoJoin && autoJoin->strokeId == pendingId;
     });
 }
+
+// The target layer as a patched AutoJoinLayer leaves it. On the first application the change
+// still carries the raster it was made with; on later steps the raster is rebuilt from the live
+// layer's pixels and the patch.
+std::optional<LayerRecord> patchedLayer(const AutoJoinLayer &change, const LayerRecord &current, bool forward)
+{
+    const auto &patch = *change.patch;
+    const auto &image = std::get<Traits::Image::Opt>(current.traits());
+    if (!image || image->pixels.size() != (forward ? patch.beforeSize : patch.afterSize)) {
+        return std::nullopt;
+    }
+    if (forward) {
+        if (const auto &made = std::get<Traits::Image::Opt>(change.after.traits()); made && !made->pixels.isNull()) {
+            return change.after;
+        }
+    }
+    const auto &source = image->pixels;
+    QImage pixels;
+    if (forward) {
+        pixels = QImage(patch.afterSize, source.format());
+        if (pixels.isNull()) {
+            return std::nullopt;
+        }
+        pixels.fill(Qt::transparent);
+        copyRasterPixels(pixels, patch.offset, source, source.rect());
+        copyRasterPixels(pixels, patch.rect.topLeft(), patch.afterPixels, patch.afterPixels.rect());
+    } else {
+        pixels = source.copy(QRect(patch.offset, patch.beforeSize));
+        if (pixels.isNull()) {
+            return std::nullopt;
+        }
+        copyRasterPixels(pixels, patch.rect.topLeft() - patch.offset, patch.beforePixels, patch.beforePixels.rect());
+    }
+    pixels.setDevicePixelRatio(source.devicePixelRatio());
+    LayerRecord result = forward ? change.after : change.before;
+    std::get<Traits::Image::Opt>(result.traits())->pixels = pixels;
+    return result;
+}
+}
+
+void copyRasterPixels(QImage &dst, QPoint to, const QImage &src, const QRect &requested)
+{
+    const QRect from = requested.intersected(src.rect());
+    const QRect target(to + (from.topLeft() - requested.topLeft()), from.size());
+    const QRect clipped = target.intersected(dst.rect());
+    if (clipped.isEmpty()) {
+        return;
+    }
+    const QPoint source = from.topLeft() + (clipped.topLeft() - target.topLeft());
+    const qsizetype bytes = qsizetype(clipped.width()) * 4;
+    for (int row = 0; row < clipped.height(); ++row) {
+        std::memcpy(dst.scanLine(clipped.top() + row) + qsizetype(clipped.left()) * 4, src.constScanLine(source.y() + row) + qsizetype(source.x()) * 4, bytes);
+    }
 }
 
 qsizetype History::undoDepth() const
@@ -51,15 +106,32 @@ HistoryItem::shared_ptr History::lastCropItem() const
     return nullptr;
 }
 
-HistoryItem::shared_ptr History::lastTransformItem() const
+HistoryItem::shared_ptr History::lastTransformItem(qsizetype end) const
 {
-    for (qsizetype index = m_cursor; index > 0; --index) {
+    for (qsizetype index = end < 0 ? m_cursor : std::min(end, m_transactions.size()); index > 0; --index) {
         const auto &item = m_transactions[index - 1].item;
         if (item && std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value()) {
             return item;
         }
     }
     return nullptr;
+}
+
+CanvasState History::canvasAfterStep(bool backward) const
+{
+    CanvasState canvas = m_canvas;
+    const auto *transaction = backward ? undoTransaction() : redoTransaction();
+    if (!transaction) {
+        return canvas;
+    }
+    const auto &deltas = transaction->deltas;
+    for (qsizetype step = 0; step < deltas.size(); ++step) {
+        const auto &delta = deltas[backward ? deltas.size() - 1 - step : step];
+        if (const auto *resize = std::get_if<ResizeCanvas>(&delta)) {
+            canvas = backward ? resize->before : resize->after;
+        }
+    }
+    return canvas;
 }
 
 const LayerStore &History::layerStore() const
@@ -110,7 +182,7 @@ HistoryItem::shared_ptr History::beginLayer(const HistoryItem::shared_ptr &item)
     return item;
 }
 
-History::ListsChangedResult History::finishPendingLayer()
+History::ListsChangedResult History::finishPendingLayer(const std::optional<CanvasState> &canvas, const std::optional<SelectionState> &selectionAfter)
 {
     if (!m_pendingItem || !m_pendingItem->isValid()) {
         return {};
@@ -119,11 +191,30 @@ History::ListsChangedResult History::finishPendingLayer()
     dropRedo();
     HistoryTransaction transaction;
     transaction.item = m_pendingItem;
+    transaction.selectionBefore = m_selection;
     transaction.deltas.append(InsertLayer{*m_pendingItem, m_layers.indexOf(m_pendingItem->id)});
+    if (canvas && *canvas != m_canvas) {
+        transaction.deltas.append(ResizeCanvas{m_canvas, *canvas});
+        m_canvas = *canvas;
+    }
+    if (selectionAfter) {
+        transaction.selectionAfter = selectionAfter;
+        m_selection = *selectionAfter;
+    }
     m_transactions.append(std::move(transaction));
     ++m_cursor;
     m_pendingItem.reset();
     return {true, redoChanged};
+}
+
+const HistoryTransaction *History::undoTransaction() const
+{
+    return m_cursor > 0 ? &m_transactions[m_cursor - 1] : nullptr;
+}
+
+const HistoryTransaction *History::redoTransaction() const
+{
+    return m_cursor < m_transactions.size() ? &m_transactions[m_cursor] : nullptr;
 }
 
 HistoryItem::shared_ptr History::pendingItem() const
@@ -211,6 +302,15 @@ History::ListsChangedResult History::commit(HistoryTransaction transaction)
         m_selection = *transaction.selectionAfter;
     }
     dropRedo();
+    // A patched raster change carried its finished raster only for this first application; the
+    // live layer holds it now, and later steps rebuild it from the patch.
+    for (auto &delta : transaction.deltas) {
+        if (auto *join = std::get_if<AutoJoinLayer>(&delta); join && join->patch) {
+            if (auto &image = std::get<Traits::Image::Opt>(join->after.traits())) {
+                image->pixels = QImage();
+            }
+        }
+    }
     if (transaction.item && transaction.item->id != 0) {
         if (const auto current = m_layers.find(transaction.item->id)) {
             transaction.item = current;
@@ -221,27 +321,16 @@ History::ListsChangedResult History::commit(HistoryTransaction transaction)
     return {true, redoChanged};
 }
 
-History::ItemReplacedResult History::pop()
+HistoryItem::shared_ptr History::discardPending()
 {
-    if (m_pendingItem) {
-        auto item = m_layers.remove(m_pendingItem->id);
-        m_pendingItem.reset();
-        return {item, false};
-    }
-    if (m_cursor == 0) {
+    // Only a gesture that was never recorded can be discarded. Committed transactions are
+    // left to undo, so nothing the user can redo is ever silently dropped.
+    if (!m_pendingItem) {
         return {};
     }
-    const bool redoChanged = m_cursor < m_transactions.size();
-    auto transaction = m_transactions.takeAt(m_cursor - 1);
-    for (auto it = transaction.deltas.rbegin(); it != transaction.deltas.rend(); ++it) {
-        apply(*it, false);
-    }
-    --m_cursor;
-    dropRedo();
-    if (m_cleanCursor && *m_cleanCursor > m_cursor) {
-        m_cleanCursor.reset();
-    }
-    return {transaction.item, redoChanged};
+    auto item = m_layers.remove(m_pendingItem->id);
+    m_pendingItem.reset();
+    return item;
 }
 
 bool History::undo()
@@ -341,13 +430,9 @@ bool History::apply(HistoryDelta &delta, bool forward)
                 if (forward) {
                     return m_layers.insert(change.index, std::make_shared<LayerRecord>(change.after));
                 }
-                // Locks and visibility belong to the layer rather than to the snapshot that
-                // created it, so they travel with the record while it is out of the store.
-                m_layers.captureState(change.after);
                 return bool(m_layers.remove(change.after.id));
             } else if constexpr (std::is_same_v<T, RemoveLayer>) {
                 if (forward) {
-                    m_layers.captureState(change.before);
                     return bool(m_layers.remove(change.before.id));
                 }
                 return m_layers.insert(change.index, std::make_shared<LayerRecord>(change.before));
@@ -356,23 +441,37 @@ bool History::apply(HistoryDelta &delta, bool forward)
             } else if constexpr (std::is_same_v<T, ReorderLayer>) {
                 return m_layers.reorder(change.id, forward ? change.afterIndex : change.beforeIndex);
             } else if constexpr (std::is_same_v<T, AutoJoinLayer>) {
+                const auto current = m_layers.find(change.before.id);
+                if (!current) {
+                    return false;
+                }
+                const LayerRecord previous = *current; // Shares its pixels; restores a failed step.
+                std::optional<LayerRecord> target = forward ? change.after : change.before;
+                if (change.patch) {
+                    target = patchedLayer(change, previous, forward);
+                    if (!target) {
+                        return false;
+                    }
+                }
+                if (!m_layers.update(*target)) {
+                    return false;
+                }
                 if (!forward) {
-                    return m_layers.update(change.before);
+                    return true;
                 }
-                if (!m_layers.update(change.after)) {
+                if (change.strokeId && m_layers.find(change.strokeId) && !m_layers.remove(change.strokeId)) {
+                    m_layers.update(previous);
                     return false;
                 }
-                if (m_layers.find(change.strokeId) && !m_layers.remove(change.strokeId)) {
-                    m_layers.update(change.before);
-                    return false;
-                }
-                if (m_pendingItem && m_pendingItem->id == change.strokeId) {
+                if (change.strokeId && m_pendingItem && m_pendingItem->id == change.strokeId) {
                     m_pendingItem.reset();
                 }
                 return true;
             } else if constexpr (std::is_same_v<T, ResizeCanvas>) {
                 m_canvas = forward ? change.after : change.before;
                 return true;
+            } else if constexpr (std::is_same_v<T, SetLayerState>) {
+                return m_layers.setState(change.id, forward ? change.after : change.before);
             } else {
                 static_assert(!sizeof(T), "Unhandled history delta");
             }

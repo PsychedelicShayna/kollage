@@ -14,63 +14,78 @@ AnimatedLoader {
     id: root
     required property AnnotationViewport viewport
     readonly property AnnotationDocument document: viewport.document
-    readonly property bool shouldShow: enabled
-        && document.selectedItem.options & AnnotationTool.TextOption
-        && (document.tool.options & AnnotationTool.TextOption
-            || document.tool.type === AnnotationTool.SelectTool)
+    readonly property bool shouldShow: enabled && !!document
+        && !document.transformActive && !document.multipleSelection
+        && (document.tool.options & AnnotationTool.TextOption) !== 0
+        && (document.selectedItem.options & AnnotationTool.TextOption) !== 0
+        && editableLayer
+
+    function isEditableLayer(doc: AnnotationDocument, id: var): bool {
+        return !!doc && id !== 0 && !doc.isLayerHidden(id)
+            && !doc.isContentLocked(id) && !doc.isLayerLocked(id)
+    }
+    property bool editableLayer: false
+    function updateEditableLayer(): void {
+        editableLayer = !!document && isEditableLayer(document, document.primaryLayerId)
+    }
+    onDocumentChanged: updateEditableLayer()
+    Connections {
+        target: root.document
+        function onSelectionChanged(): void { root.updateEditableLayer() }
+        function onLayerLocksChanged(): void { root.updateEditableLayer() }
+        function onLayerVisibilityChanged(): void { root.updateEditableLayer() }
+    }
+    onShouldShowChanged: {
+        if (shouldShow) {
+            item?.forceActiveFocus()
+        }
+    }
 
     state: shouldShow ? "active" : "inactive"
 
     sourceComponent: T.TextArea {
         id: textField
-        readonly property bool mirrored: effectiveHorizontalAlignment === TextInput.AlignRight
+        property rect layoutRect
+        property matrix4x4 authoredToViewport
 
         LayoutMirroring.enabled: false
         LayoutMirroring.childrenInherit: true
 
-        Binding on implicitWidth {
-            value: root.document.selectedItem.mousePath.boundingRect.width
+        implicitWidth: layoutRect.width
+        implicitHeight: layoutRect.height
+        Binding on layoutRect {
+            value: root.document.selectedItem.textLayoutRect
             restoreMode: Binding.RestoreNone
             when: root.shouldShow
         }
-        Binding on implicitHeight {
-            value: root.document.selectedItem.mousePath.boundingRect.height
+        Binding on authoredToViewport {
+            value: {
+                const document = root.document
+                let matrix = document.renderTransform.times(document.selectedItem.textTransform)
+                matrix.translate(Qt.vector3d(layoutRect.x, layoutRect.y, 0))
+                return matrix
+            }
             restoreMode: Binding.RestoreNone
             when: root.shouldShow
-        }
-        Binding {
-            target: root
-            property: "x"
-            when: root.shouldShow
-            value: root.document.selectedItem.mousePath.boundingRect.x - root.document.canvasRect.x
-            restoreMode: Binding.RestoreNone
-        }
-        Binding {
-            target: root
-            property: "y"
-            when: root.shouldShow
-            value: root.document.selectedItem.mousePath.boundingRect.y - root.document.canvasRect.y
-            restoreMode: Binding.RestoreNone
         }
         property color textColor
         Binding on textColor {
-            value: root.document.selectedItem.options & AnnotationTool.TextOption ?
-                root.document.selectedItem.fontColor : root.document.tool.fontColor
+            value: root.document.selectedItem.fontColor
             restoreMode: Binding.RestoreNone
             when: root.shouldShow
         }
         color: Qt.rgba(textColor.r, textColor.g, textColor.b, 0)
         Binding on font {
-            value: root.document.selectedItem.options & AnnotationTool.TextOption ?
-                root.document.selectedItem.font : root.document.tool.font
+            value: root.document.selectedItem.font
             restoreMode: Binding.RestoreNone
             when: root.shouldShow
         }
-
+        // The loader can remain visible while fading out; stop accepting input immediately.
+        enabled: root.shouldShow
         focus: true
         selectByMouse: true
-        selectionColor: Qt.rgba(1-textColor.r, 1-textColor.g, 1-textColor.b, 1)
-        selectedTextColor: Qt.rgba(textColor.r, textColor.g, textColor.b, 1)
+        selectionColor: palette.highlight
+        selectedTextColor: palette.highlightedText
         cursorPosition: {
             const mapped = mapFromItem(root.viewport, root.viewport.pressPosition)
             return positionAt(mapped.x, mapped.y)
@@ -147,7 +162,7 @@ AnimatedLoader {
             when: root.shouldShow
         }
         onTextChanged: {
-            if (root.document.selectedItem.text === text) {
+            if (!root.shouldShow || root.document.selectedItem.text === text) {
                 return
             }
             const wasEmpty = root.document.selectedItem.text.length === 0
@@ -156,13 +171,13 @@ AnimatedLoader {
                 root.document.selectedItem.commitChanges()
             } else {
                 commitChangesTimer.scheduledDocument = root.document
-                commitChangesTimer.scheduledSelectedItemWrapper = root.document.selectedItem
+                commitChangesTimer.scheduledLayerId = root.document.primaryLayerId
                 commitChangesTimer.restart()
             }
         }
 
         Keys.onDeletePressed: (event) => {
-            event.accepted = text.length === 0
+            event.accepted = root.shouldShow && text.length === 0
             if (event.accepted) {
                 root.document.deleteSelectedItem()
             }
@@ -170,39 +185,38 @@ AnimatedLoader {
 
         Timer {
             id: commitChangesTimer
-            property var scheduledDocument
-            property var scheduledSelectedItemWrapper
+            property AnnotationDocument scheduledDocument
+            property var scheduledLayerId: 0
             interval: 250
-            onTriggered: {
-                if (root.document === scheduledDocument
-                        && root.document.selectedItem === scheduledSelectedItemWrapper) {
-                    root.document.selectedItem.commitChanges()
-                }
+            onTriggered: flush()
+
+            function clear(): void {
+                stop()
                 scheduledDocument = null
-                scheduledSelectedItemWrapper = null
+                scheduledLayerId = 0
+            }
+            function flush(): void {
+                const document = scheduledDocument
+                const id = scheduledLayerId
+                clear()
+                if (root.isEditableLayer(document, id) && id === document.primaryLayerId
+                    && !document.transformActive) {
+                    document.selectedItem.commitChanges()
+                }
             }
         }
 
         Connections {
             target: root.document
             function onSelectedItemWrapperChanged(): void {
-                commitChangesTimer.stop()
-                commitChangesTimer.scheduledDocument = null
-                commitChangesTimer.scheduledSelectedItemWrapper = null
+                commitChangesTimer.clear()
             }
         }
 
         Connections {
             target: root
             function onDocumentChanged(): void {
-                if (commitChangesTimer.running
-                        && commitChangesTimer.scheduledDocument
-                        && commitChangesTimer.scheduledSelectedItemWrapper) {
-                    commitChangesTimer.scheduledSelectedItemWrapper.commitChanges()
-                }
-                commitChangesTimer.stop()
-                commitChangesTimer.scheduledDocument = null
-                commitChangesTimer.scheduledSelectedItemWrapper = null
+                commitChangesTimer.flush()
                 textField.select(0, 0)
             }
         }
@@ -214,7 +228,7 @@ AnimatedLoader {
         background: P.DashedOutline {
             pathHints: ShapePath.PathLinear
             strokeWidth: Utils.clamp(Utils.dprRound(1, Screen.devicePixelRatio),
-                                     1 / Screen.devicePixelRatio)  / root.viewport.scale
+                1 / Screen.devicePixelRatio) / Utils.combinedScale(textField.authoredToViewport) / root.viewport.scale
         }
 
         FontMetrics {
@@ -222,66 +236,11 @@ AnimatedLoader {
             font: textField.font
         }
 
-        Rectangle {
-            id: handle
-            implicitHeight: fontMetrics.height % 2 ? fontMetrics.height + 1 : fontMetrics.height
-            implicitWidth: implicitHeight
-            anchors.left: textField.effectiveHorizontalAlignment === TextInput.AlignRight ?
-                parent.right : undefined
-            anchors.right: textField.effectiveHorizontalAlignment === TextInput.AlignLeft ?
-                parent.left : undefined
-            anchors.margins: Kirigami.Units.mediumSpacing
-            radius: height / 2
-            color: Kirigami.Theme.backgroundColor
-            Kirigami.Icon {
-                height: Kirigami.Units.iconSizes.roundedIconSize(parent.height)
-                width: height
-                anchors.centerIn: parent
-                source: "transform-move"
-            }
-            DragHandler {
-                id: dragHandler
-                target: null
-                cursorShape: Qt.SizeAllCursor
-                dragThreshold: 0
-                property point lastDocumentPos
-                onActiveTranslationChanged: if (active && lastDocumentPos !== undefined) {
-                    // We use the difference between the current document position
-                    // and a stored document press position instead of activeTranslation
-                    // so that the real translation can be tracked regardless of how the view is scaled.
-                    let documentMousePos = Utils.sceneToDocumentPoint(centroid.scenePosition, root.viewport)
-
-                    let matrix = Qt.matrix4x4()
-                    matrix.translate(
-                        // We want the relative mouse movement since the last onActiveTranslationChanged
-                        Qt.vector2d(documentMousePos.x - lastDocumentPos.x, documentMousePos.y - lastDocumentPos.y)
-                    )
-                    root.document.selectedItem.applyTransform(matrix)
-                    lastDocumentPos = documentMousePos;
-                }
-                // DragHandler::activeChanged is emitted before DragHandler::translationChanged.
-                // HandlerPoint is completely updated, so we don't want to do onCentroidChanged.
-                // Otherwise, we would update our document press position when we don't want to.
-                onActiveChanged: if (active) {
-                    lastDocumentPos = Utils.sceneToDocumentPoint(centroid.scenePressPosition, root.viewport)
-                } else {
-                    root.document.selectedItem.commitChanges()
-                }
-            }
-            TapHandler {
-                cursorShape: Qt.SizeAllCursor
-            }
-            HoverHandler {
-                cursorShape: Qt.SizeAllCursor
-            }
-        }
         P.TextContextMenu {
             id: contextMenu
             target: textField
         }
-        transform: Matrix4x4 {
-            matrix: root.document.transform
-        }
+        transform: Matrix4x4 { matrix: textField.authoredToViewport }
         onPressed: (event) => {
             if (event.button === Qt.RightButton) {
                 contextMenu.popup(event.x, event.y)
@@ -292,7 +251,7 @@ AnimatedLoader {
                 contextMenu.popup(event.x, event.y)
             }
         }
-        Component.onCompleted: forceActiveFocus()
+        Component.onCompleted: if (root.shouldShow) forceActiveFocus()
     }
 }
 

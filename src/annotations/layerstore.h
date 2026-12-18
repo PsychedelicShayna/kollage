@@ -54,17 +54,16 @@ enum Value {
 Q_ENUM_NS(Value)
 }
 
-// Locks and visibility describe the layer itself, not the content it currently holds. They
-// are carried separately so that a history snapshot, which always predates every later lock
-// or visibility change, cannot revert them when it is applied.
+// Locks and visibility describe the layer itself rather than its content. Every change to them is
+// its own history transaction (SetLayerState), so content snapshots never need to override them.
 struct KOLLAGE_EXPORT LayerState {
-    // Layer lock: the layer cannot be deleted. The bottom layer is always locked.
+    // Layer lock: content and property lock, plus not deletable and not pickable on the canvas.
     bool layerLocked = false;
-    // Content lock: nothing can be burned into this layer.
+    // Content lock: nothing can be painted, erased, embedded, joined or merged into this layer.
     bool contentLocked = false;
-    // Property lock: the layer's properties, including its position, cannot be changed.
+    // Property lock: geometry and style are read-only; the layer stays selectable.
     bool propertyLocked = false;
-    // Visibility is view state and is intentionally not tracked in document history.
+    // A hidden layer is not painted, not pickable and not exported.
     bool hidden = false;
 
     bool operator==(const LayerState &other) const = default;
@@ -78,11 +77,13 @@ struct KOLLAGE_EXPORT LayerRecord {
 
     LayerId id = 0;
     LayerKind kind = LayerKind::Rectangle;
-    // See LayerState: these four are the layer's own state and survive history snapshots.
+    // See LayerState.
     bool layerLocked = false;
     bool contentLocked = false;
     bool propertyLocked = false;
     bool hidden = false;
+    // A user-facing name such as "Paint 2"; empty means the kind's name.
+    QString label;
     Traits::OptTuple m_traits;
 
     bool operator==(const LayerRecord &other) const = default;
@@ -105,9 +106,7 @@ public:
     bool empty() const;
     qsizetype indexOf(LayerId id) const;
     LayerRecord::shared_ptr find(LayerId id) const;
-    // Copy the live layer's state into a record that is about to leave the store, so that a
-    // later re-insertion of that record brings the layer back exactly as the user left it.
-    void captureState(LayerRecord &record) const;
+    bool setState(LayerId id, const LayerState &state);
 
     bool insert(qsizetype index, const LayerRecord::shared_ptr &layer);
     LayerRecord::shared_ptr remove(LayerId id, qsizetype *index = nullptr);
@@ -174,6 +173,28 @@ struct AutoJoinLayer {
     LayerRecord before;
     LayerRecord after;
     LayerId strokeId = 0;
+    // Painting into a raster layer changes a small part of it. When set, before carries no
+    // pixels, and after carries them only until the change is first recorded: each raster is
+    // rebuilt from the live layer and the changed pixels, so a stroke costs its own area in
+    // history instead of a copy of the whole layer.
+    struct Patch {
+        // Device pixels of the two rasters, and where the before raster sits in the after one.
+        QSize beforeSize;
+        QSize afterSize;
+        QPoint offset;
+        // The changed pixels, in after-raster coordinates, as they were and as they became.
+        // Outside the before raster the old values are transparent.
+        QRect rect;
+        QImage beforePixels;
+        QImage afterPixels;
+    };
+    std::optional<Patch> patch;
+};
+
+struct SetLayerState {
+    LayerId id = 0;
+    LayerState before;
+    LayerState after;
 };
 
 struct CanvasState {
@@ -192,11 +213,14 @@ struct ResizeCanvas {
 struct SelectionState {
     QList<LayerId> ids;
     LayerId primary = 0;
+    // Whether the user chose this selection (Layers panel, Select tool) rather than it being
+    // the by-product of finishing a creation gesture. Only an explicit selection is a paint target.
+    bool explicitTarget = false;
 
     bool operator==(const SelectionState &other) const = default;
 };
 
-using HistoryDelta = std::variant<InsertLayer, RemoveLayer, UpdateLayer, ReorderLayer, AutoJoinLayer, ResizeCanvas>;
+using HistoryDelta = std::variant<InsertLayer, RemoveLayer, UpdateLayer, ReorderLayer, AutoJoinLayer, ResizeCanvas, SetLayerState>;
 
 struct HistoryTransaction {
     QList<HistoryDelta> deltas;
