@@ -22,6 +22,7 @@ private Q_SLOTS:
     void effectRefreshesOnBackdropChange();
     void textRemainsEditableAfterTransform_data();
     void textRemainsEditableAfterTransform();
+    void verticalTextStacksGraphemesInColumns();
 };
 
 void AnnotationTraitsTest::strokePathRequiresGeometryAndStroke()
@@ -201,7 +202,9 @@ void AnnotationTraitsTest::textRemainsEditableAfterTransform()
     Traits::transformTraits(QTransform::fromTranslate(90, 30), traits);
 
     QCOMPARE(text.layoutRect, authored);
-    const auto mapPoint = [](QPointF point) { return QPointF(90 - 2 * point.y(), 30 + 3 * point.x()); };
+    const auto mapPoint = [](QPointF point) {
+        return QPointF(90 - 2 * point.y(), 30 + 3 * point.x());
+    };
     QVERIFY(QLineF(text.transform.map(authored.topLeft()), mapPoint(authored.topLeft())).length() < 0.001);
     const QRectF transformed(mapPoint(authored.bottomLeft()), mapPoint(authored.topRight()));
     QCOMPARE(geometry.path.boundingRect(), transformed);
@@ -223,6 +226,43 @@ void AnnotationTraitsTest::textRemainsEditableAfterTransform()
     QVERIFY(QLineF(geometry.path.boundingRect().topLeft(), edited.topLeft()).length() < 0.001);
     QVERIFY(QLineF(geometry.path.boundingRect().bottomRight(), edited.bottomRight()).length() < 0.001);
     QVERIFY(Traits::interactivePath(traits).contains(edited.center()));
+}
+
+// D35: one column per line, upright graphemes top to bottom, columns left to right; caret and
+// hit test share the layout and never split a grapheme.
+void AnnotationTraitsTest::verticalTextStacksGraphemesInColumns()
+{
+    QFont font;
+    font.setPixelSize(20);
+    // Two lines with a blank line between them; the last holds a combining accent and a
+    // surrogate pair.
+    const QString text = QStringLiteral("AB\n\nCe\u0301\U0001F600");
+    const auto layout = Traits::verticalTextLayout(font, text);
+    QCOMPARE(layout.columns.size(), 3);
+    QCOMPARE(layout.columns[0].cellCount, 2);
+    QCOMPARE(layout.columns[1].cellCount, 0);
+    // "C", "e" with its accent, and the emoji: three graphemes in five UTF-16 units.
+    QCOMPARE(layout.columns[2].cellCount, 3);
+    QCOMPARE(layout.cells[3].start, 5);
+    QCOMPARE(layout.cells[3].end, 7);
+    QCOMPARE(layout.cells[4].end, text.size());
+    QVERIFY(layout.cells[1].rect.top() > layout.cells[0].rect.top());
+    QCOMPARE(layout.cells[1].rect.left(), layout.cells[0].rect.left());
+    QVERIFY(layout.cells[2].rect.left() > layout.cells[0].rect.left() + layout.columnWidth);
+    QCOMPARE(layout.size, QSizeF(3 * layout.columnWidth, 3 * layout.rowHeight));
+    for (qsizetype position : {0, 1, 2, 3, 4, 5, 7, 9}) {
+        QCOMPARE(layout.positionAt(layout.cursorRect(position).topLeft()), position);
+    }
+    QCOMPARE(layout.selectionRects(5, 9).size(), 1);
+    QCOMPARE(layout.selectionRects(0, 9).size(), 2);
+
+    // The bounds a text object gets are the layout's, anchored like horizontal text.
+    Traits::OptTuple traits;
+    std::get<Traits::Geometry::Opt>(traits).emplace(QPainterPath{QPointF(10, 30)});
+    auto &trait = std::get<Traits::Text::Opt>(traits).emplace(text, QColor(Qt::black), font);
+    trait.orientation = Traits::Text::Vertical;
+    Traits::createTextPath(traits);
+    QCOMPARE(trait.layoutRect.size(), layout.size);
 }
 
 QTEST_MAIN(AnnotationTraitsTest)

@@ -16,6 +16,7 @@ class StackBlurTest : public QObject
     Q_OBJECT
 private Q_SLOTS:
     void testFormats();
+    void comparisonCoversEveryByte();
     void testRadius();
 };
 
@@ -31,9 +32,26 @@ void StackBlurTest::testFormats()
         randomizeImageData(image1);
         QImage image2 = image1;
         StackBlur::blur(image2, 8, 8);
-        const auto result = ImageComparison::compare<QRgb>(image1, image2);
+        const auto result = ImageComparison::compare(image1, image2);
         debugString = u"Got %1 for %2"_s.arg(QDebug::toString(result), QDebug::toString(format)).toStdString();
         QVERIFY2(result == PixelDifferent, debugString.c_str());
+    }
+}
+
+// The format test is only as good as its comparison: a difference in the last byte of an
+// 8-byte-per-pixel image, or in an 8-bit image's last pixel, has to count.
+void StackBlurTest::comparisonCoversEveryByte()
+{
+    using enum ImageComparison::Result;
+    for (auto format : StackBlur::supportedImageFormats()) {
+        QImage original(7, 5, format);
+        randomizeImageData(original);
+        QImage modified = original;
+        QCOMPARE(ImageComparison::compare(original, modified), ExactSamePixels);
+        const auto lastByte = (original.width() * original.depth() + 7) / 8 - 1;
+        modified.scanLine(modified.height() - 1)[lastByte] ^= 0x01;
+        const std::string debugString = QDebug::toString(format).toStdString();
+        QVERIFY2(ImageComparison::compare(original, modified) == PixelDifferent, debugString.c_str());
     }
 }
 
@@ -72,7 +90,7 @@ void StackBlurTest::testRadius()
         QImage testImage = image;
         auto [radiusX, radiusY] = radius;
         StackBlur::blur(testImage, radiusX, radiusY);
-        return ImageComparison::compare<QRgb>(image, testImage);
+        return ImageComparison::compare(image, testImage);
     };
 
     // No change to verify since the QImages are null,

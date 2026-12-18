@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.0-or-later */
 
-#include "annotationdocument.h"
 #include "annotationviewport.h"
+#include "annotationdocument.h"
 
 #include <QQmlComponent>
 #include <QQmlEngine>
@@ -93,22 +93,28 @@ struct CanvasView {
     }
 };
 
-// The real selection tool from the QML module, over the whole canvas.
-std::unique_ptr<QObject> loadSelectionTool(QQmlEngine &engine, CanvasView &view)
+// One of the module's own QML tools, attached to the viewport as the host application does.
+std::unique_ptr<QObject> loadTool(QQmlEngine &engine, const QString &name, AnnotationViewport &viewport)
 {
     engine.addImportPath(QCoreApplication::applicationDirPath());
     QQmlComponent component(&engine);
-    component.loadFromModule(QStringLiteral("org.kollage"), QStringLiteral("AnnotationSelectionTool"));
+    component.loadFromModule(QStringLiteral("org.kollage"), name);
     if (!component.isReady()) {
         qWarning() << component.errorString();
         return {};
     }
-    std::unique_ptr<QObject> instance(component.createWithInitialProperties({{QStringLiteral("viewport"), QVariant::fromValue(&view.viewport)}}));
+    std::unique_ptr<QObject> instance(component.createWithInitialProperties({{QStringLiteral("viewport"), QVariant::fromValue(&viewport)}}));
     if (auto *item = qobject_cast<QQuickItem *>(instance.get())) {
-        item->setParentItem(&view.viewport);
-        item->setPosition(-view.viewport.viewportRect().topLeft());
+        item->setParentItem(&viewport);
+        item->setPosition(-viewport.viewportRect().topLeft());
     }
     return instance;
+}
+
+// The real selection tool from the QML module, over the whole canvas.
+std::unique_ptr<QObject> loadSelectionTool(QQmlEngine &engine, CanvasView &view)
+{
+    return loadTool(engine, QStringLiteral("AnnotationSelectionTool"), view.viewport);
 }
 
 LayerId baseLayer(AnnotationDocument &document)
@@ -134,6 +140,10 @@ private Q_SLOTS:
     void switchToolAndDocumentDuringInput();
     void disableAndUngrabFinishOwnedGestures();
     void destroyDocumentDuringPress();
+    void placementGrowsTheCanvasOnRelease();
+    void hoverOutlineFollowsLayerIdentity();
+    void textEditorGivesWayToGroupsAndHandles();
+    void verticalTextEditorFollowsTheDocumentLayout();
     void moveFollowsAndCancels();
     void frozenSelectionLetsDragsThrough();
     void emptyTextDoesNotStrandMoves();
@@ -561,6 +571,160 @@ void AnnotationViewportTest::destroyDocumentDuringPress()
     QVERIFY(!view.viewport.isHovered());
     QCOMPARE(documentChanges.size(), 1);
     QTest::mouseRelease(&view.window, Qt::LeftButton, {}, {75, 75});
+}
+
+// D34/J4: dragging a placed image past the edge grows the canvas shown on release, while the
+// placement stays open; Esc takes it all back, Enter records it as one edit.
+void AnnotationViewportTest::placementGrowsTheCanvasOnRelease()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    CanvasView view(document);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+    const auto before = document.renderToImage();
+    const auto depth = document.undoStackDepth();
+    QImage image(40, 30, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::blue);
+    for (const auto key : {Qt::Key_Escape, Qt::Key_Return}) {
+        QVERIFY(document.insertImage(image, QPointF(150, 60)));
+        view.drag({170, 75}, {238, 75});
+        QVERIFY(document.placementActive());
+        QCOMPARE(document.canvasRect(), QRectF(0, 0, 258, 180));
+        // The committed document is what an export gets until the placement is accepted.
+        QCOMPARE(document.renderToImage(), before);
+        QTest::keyClick(&view.window, key);
+        QVERIFY(!document.placementActive());
+        if (key == Qt::Key_Escape) {
+            QCOMPARE(document.canvasRect(), QRectF(0, 0, 240, 180));
+            QCOMPARE(document.undoStackDepth(), depth);
+            QCOMPARE(document.renderToImage(), before);
+        }
+    }
+    QCOMPARE(document.canvasRect(), QRectF(0, 0, 258, 180));
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    const auto placed = document.renderToImage();
+    QCOMPARE(placed.size(), QSize(258, 180));
+    QCOMPARE(placed.pixelColor(250, 75), QColor(Qt::blue));
+    // What was there did not move.
+    QCOMPARE(placed.pixelColor(100, 100), QColor(Qt::white));
+    document.undo();
+    QCOMPARE(document.canvasRect(), QRectF(0, 0, 240, 180));
+    QCOMPARE(document.renderToImage(), before);
+}
+
+// B8: two layers with the same outline are still two layers; hovering the one that is not
+// selected shows its outline.
+void AnnotationViewportTest::hoverOutlineFollowsLayerIdentity()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    const auto bottom = rectangle(document, {40, 40, 60, 40}, Qt::red);
+    const auto top = rectangle(document, {40, 40, 60, 40}, Qt::blue);
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.selectLayer(bottom);
+    CanvasView view(document);
+    QQmlEngine engine;
+    const auto hover = loadTool(engine, QStringLiteral("HoverOutline"), view.viewport);
+    QVERIFY(hover);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+    QTest::mouseMove(&view.window, {70, 60});
+    QTRY_COMPARE(view.viewport.hoveredLayerId(), top);
+    QTRY_VERIFY(hover->property("item").value<QQuickItem *>());
+    auto *outline = hover->property("item").value<QQuickItem *>();
+    QTRY_VERIFY(outline->isVisible());
+    document.selectLayer(top);
+    QTRY_VERIFY(!outline->isVisible());
+}
+
+// B8: the text editor edits one text object; a group selection and a transform session both
+// belong to the selection tool, whose handles appear for a single text object too.
+void AnnotationViewportTest::textEditorGivesWayToGroupsAndHandles()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    const auto other = rectangle(document, {150, 100, 40, 30}, Qt::red);
+    document.deselectItem();
+    document.tool()->setType(AnnotationTool::TextTool);
+    // Large enough that the handles sit on the real corners rather than on a minimum span.
+    QFont font;
+    font.setPixelSize(24);
+    document.tool()->setFont(font);
+    document.tool()->setTextOrientation(AnnotationTool::HorizontalText);
+    document.beginItem({35, 40});
+    const auto text = document.selectedLayerId();
+    document.selectedItemWrapper()->setText(QStringLiteral("Hello world\nsecond line"));
+    document.finishItem();
+    CanvasView view(document);
+    QQmlEngine engine;
+    const auto editor = loadTool(engine, QStringLiteral("TextTool"), view.viewport);
+    const auto selection = loadTool(engine, QStringLiteral("AnnotationSelectionTool"), view.viewport);
+    QVERIFY(editor && selection);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+    document.selectLayer(text);
+    QTRY_VERIFY(editor->property("shouldShow").toBool());
+
+    document.toggleLayerSelection(other);
+    QVERIFY(document.hasMultipleSelection());
+    QTRY_VERIFY(!editor->property("shouldShow").toBool());
+
+    document.selectLayer(text);
+    QTRY_VERIFY(editor->property("shouldShow").toBool());
+    QVERIFY(document.beginSelectionTransform());
+    QTRY_VERIFY(selection->property("showTransform").toBool());
+    QVERIFY(!editor->property("shouldShow").toBool());
+    // The handles are really there: a corner drags the text object's bounds, Esc restores them.
+    auto *handles = qobject_cast<QQuickItem *>(selection.get());
+    QVERIFY(handles);
+    // The loader animates in; the handles exist only once its item is there and shown.
+    QTRY_VERIFY(handles->property("item").value<QQuickItem *>() && handles->property("item").value<QQuickItem *>()->isVisible());
+    const auto bounds = document.selectionGeometryBounds();
+    const auto corner = handles->mapToScene(document.selectionBounds().bottomRight()).toPoint() + QPoint(1, 1);
+    QTest::mousePress(&view.window, Qt::LeftButton, {}, corner);
+    QVERIFY(selection->property("dragging").toBool());
+    for (int i = 1; i <= 4; ++i) {
+        QTest::mouseMove(&view.window, corner + QPoint(6, 4) * i);
+    }
+    QTest::mouseRelease(&view.window, Qt::LeftButton, {}, corner + QPoint(24, 16));
+    QVERIFY(document.transformActive());
+    QVERIFY(document.selectionGeometryBounds().bottomRight().x() > bounds.bottomRight().x() + 10);
+    QTest::keyClick(&view.window, Qt::Key_Escape);
+    QCOMPARE(document.selectionGeometryBounds(), bounds);
+    QTRY_VERIFY(editor->property("shouldShow").toBool());
+}
+
+// D35: vertical text is edited in the layout the document draws: Down is the next glyph of the
+// column, Right the same row of the next column. A horizontal TextArea would jump elsewhere.
+void AnnotationViewportTest::verticalTextEditorFollowsTheDocumentLayout()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    document.tool()->setType(AnnotationTool::TextTool);
+    document.tool()->setTextOrientation(AnnotationTool::VerticalText);
+    document.beginItem({35, 40});
+    document.selectedItemWrapper()->setText(QStringLiteral("ABC\nDE"));
+    document.finishItem();
+    document.tool()->setTextOrientation(AnnotationTool::HorizontalText);
+    CanvasView view(document);
+    QQmlEngine engine;
+    const auto editor = loadTool(engine, QStringLiteral("TextTool"), view.viewport);
+    QVERIFY(editor);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+    QTRY_VERIFY(editor->property("shouldShow").toBool());
+    QTRY_VERIFY(editor->property("item").value<QQuickItem *>());
+    auto *field = editor->property("item").value<QQuickItem *>();
+    QVERIFY(field->property("vertical").toBool());
+    field->forceActiveFocus();
+    field->setProperty("cursorPosition", 0);
+    QTest::keyClick(&view.window, Qt::Key_Down);
+    QCOMPARE(field->property("cursorPosition").toInt(), 1);
+    QTest::keyClick(&view.window, Qt::Key_Right);
+    QCOMPARE(field->property("cursorPosition").toInt(), 5);
+    QTest::keyClick(&view.window, Qt::Key_Down, Qt::ShiftModifier);
+    QCOMPARE(field->property("selectionStart").toInt(), 5);
+    QCOMPARE(field->property("selectionEnd").toInt(), 6);
+    // Typing still goes through the TextArea into the object.
+    QTest::keyClick(&view.window, Qt::Key_X);
+    QCOMPARE(document.selectedItemWrapper()->text(), QStringLiteral("ABC\nDx"));
 }
 
 void AnnotationViewportTest::moveFollowsAndCancels()

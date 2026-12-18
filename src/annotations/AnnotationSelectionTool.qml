@@ -120,6 +120,8 @@ AnimatedLoader {
                     const bounds = root.document.selectionGeometryBounds
                     pivot = Qt.point(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
                 }
+                // D34: a released handle grows the canvas shown to contain the result.
+                onReleased: root.document.growCanvasToSelection()
                 onPositionChanged: (mouse) => {
                     if (!pressed || !root.showTransform) {
                         return

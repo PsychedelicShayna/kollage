@@ -36,6 +36,8 @@ QString layerLabel(LayerKind kind)
         return QStringLiteral("Image");
     case LayerKind::Raster:
         return QStringLiteral("Raster");
+    case LayerKind::Diamond:
+        return QStringLiteral("Diamond");
     }
     return {};
 }

@@ -12,6 +12,11 @@
         <choices name="AnnotationTool::Tool"></choices>
         <default>AnnotationTool::Tool::NoTool</default>
     </entry>
+    <entry name="textOrientation" type="Enum">
+        <label>The orientation of new text annotations</label>
+        <choices name="AnnotationTool::TextOrientation"></choices>
+        <default>AnnotationTool::TextOrientation::HorizontalText</default>
+    </entry>
 
     <entry name="freehandStrokeWidth" type="UInt">
         <label>Stroke width for freehand annotation tool</label>
@@ -43,6 +48,16 @@
         <default>2</default>
         <min>0</min>
     </entry>
+    <entry name="diamondStrokeWidth" type="UInt">
+        <label>Stroke width for diamond annotation tool</label>
+        <default>2</default>
+        <min>0</min>
+    </entry>
+    <entry name="eraserStrokeWidth" type="UInt">
+        <label>Stroke width for eraser tool</label>
+        <default>20</default>
+        <min>1</min>
+    </entry>
 
     <entry name="freehandStrokeColor" type="Color">
         <label>Stroke color for freehand annotation tool</label>
@@ -68,6 +83,10 @@
         <label>Stroke color for ellipse annotation tool</label>
         <default>0,0,0,255</default>
     </entry>
+    <entry name="diamondStrokeColor" type="Color">
+        <label>Stroke color for diamond annotation tool</label>
+        <default>0,0,0,255</default>
+    </entry>
 
     <entry name="rectangleFillColor" type="Color">
         <label>Fill color for rectangle annotation tool</label>
@@ -75,6 +94,10 @@
     </entry>
     <entry name="ellipseFillColor" type="Color">
         <label>Fill color for ellipse annotation tool</label>
+        <default>255,0,0,255</default>
+    </entry>
+    <entry name="diamondFillColor" type="Color">
+        <label>Fill color for diamond annotation tool</label>
         <default>255,0,0,255</default>
     </entry>
     <entry name="numberFillColor" type="Color">
@@ -129,6 +152,10 @@
     </entry>
     <entry name="ellipseShadow" type="Bool">
         <label>Whether ellipse annotation tool has a drop shadow</label>
+        <default>true</default>
+    </entry>
+    <entry name="diamondShadow" type="Bool">
+        <label>Whether diamond annotation tool has a drop shadow</label>
         <default>true</default>
     </entry>
     <entry name="textShadow" type="Bool">

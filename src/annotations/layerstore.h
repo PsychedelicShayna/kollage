@@ -31,6 +31,8 @@ enum class LayerKind {
     Number,
     Image,
     Raster,
+    // Appended so that the numbers QML already uses keep their meaning.
+    Diamond,
 };
 
 namespace LayerKindQml
@@ -50,6 +52,7 @@ enum Value {
     Number = static_cast<int>(LayerKind::Number),
     Image = static_cast<int>(LayerKind::Image),
     Raster = static_cast<int>(LayerKind::Raster),
+    Diamond = static_cast<int>(LayerKind::Diamond),
 };
 Q_ENUM_NS(Value)
 }

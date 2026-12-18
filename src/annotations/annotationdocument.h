@@ -254,6 +254,17 @@ public:
     LayerId insertImage(const QImage &image, const QRectF &targetRect);
     Q_INVOKABLE LayerId insertImage(const QImage &image, const QPointF &topLeft);
     Q_INVOKABLE LayerId embedImage(const QImage &image, const QRectF &targetRect);
+    // D34, the two answers to "Fit canvas to image?" for the image being placed. Both only
+    // change the placement preview: Enter records them with it, Esc takes them back. An id that
+    // is not the placement in progress is ignored and returns false.
+    // Yes: grow the canvas to contain the image at 1:1.
+    Q_INVOKABLE bool fitCanvasToLayer(LayerId layerId);
+    // No: scale the image down uniformly and move it so that it lies inside the canvas.
+    Q_INVOKABLE bool scaleLayerToCanvas(LayerId layerId);
+    // D34: while a transform or placement session is open, grow the canvas shown to contain the
+    // selection. Called when a drag of the selection is released; the committed canvas grows
+    // only when the session is recorded. Returns whether the canvas shown now contains it.
+    Q_INVOKABLE bool growCanvasToSelection();
 
     // True when there is an item at the end of the undo stack and it is invalid.
     bool isCurrentItemValid() const;
@@ -398,6 +409,8 @@ class KOLLAGE_EXPORT SelectedItemWrapper : public QObject
     // rotated or scaled text exactly.
     Q_PROPERTY(QRectF textLayoutRect READ textLayoutRect NOTIFY geometryPathChanged)
     Q_PROPERTY(QMatrix4x4 textTransform READ textTransform NOTIFY geometryPathChanged)
+    // D35. Text objects only; the tool's orientation only decides how new text starts.
+    Q_PROPERTY(AnnotationTool::TextOrientation textOrientation READ textOrientation WRITE setTextOrientation NOTIFY textOrientationChanged)
 
 public:
     SelectedItemWrapper(AnnotationDocument *document);
@@ -453,6 +466,16 @@ public:
     QRectF textLayoutRect() const;
     QMatrix4x4 textTransform() const;
 
+    AnnotationTool::TextOrientation textOrientation() const;
+    void setTextOrientation(AnnotationTool::TextOrientation orientation);
+    // The vertical text layout the document draws, for an editor overlay. Coordinates are relative
+    // to textLayoutRect's top-left, positions are UTF-16 offsets. Only meaningful for vertical text.
+    Q_INVOKABLE int textPositionAt(const QPointF &point) const;
+    // The cell box whose top edge is the caret at this position.
+    Q_INVOKABLE QRectF textCursorRectangle(int position) const;
+    // One rectangle per column that [start, end) touches.
+    Q_INVOKABLE QVariantList textSelectionRectangles(int start, int end) const;
+
 Q_SIGNALS:
     void strokeWidthChanged();
     void strokeColorChanged();
@@ -469,6 +492,7 @@ Q_SIGNALS:
     // The wrapped item changed, including to or from no item at all. Declared last so that
     // adding it leaves the existing signal indices, and therefore the library's ABI, alone.
     void selectedItemChanged();
+    void textOrientationChanged();
 
 private:
     friend class AnnotationDocument;

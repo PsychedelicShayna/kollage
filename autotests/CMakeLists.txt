@@ -40,6 +40,22 @@ ecm_mark_as_test(annotationtraitstest_bin)
 add_test(NAME annotationtraitstest COMMAND annotationtraitstest_bin)
 set_tests_properties(annotationtraitstest PROPERTIES TIMEOUT 10 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+# ImageDocument and its commands are not exported, so the test compiles them directly.
+add_executable(imagedocumenttest_bin
+    imagedocumenttest.cpp
+    ../src/imagedocument.cpp
+    ../src/commands/undocommand.cpp
+    ../src/commands/cropcommand.cpp
+    ../src/commands/mirrorcommand.cpp
+    ../src/commands/resizecommand.cpp
+    ../src/commands/rotatecommand.cpp
+)
+target_include_directories(imagedocumenttest_bin PRIVATE ../src)
+target_link_libraries(imagedocumenttest_bin PRIVATE Qt::Test Qt::Gui Qt::Qml)
+ecm_mark_as_test(imagedocumenttest_bin)
+add_test(NAME imagedocumenttest COMMAND imagedocumenttest_bin)
+set_tests_properties(imagedocumenttest PROPERTIES TIMEOUT 10 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 
 add_executable(stackblurbenchmark_bin
     stackblurtest_helpers.h

@@ -8,12 +8,12 @@
 #include "utils.h"
 
 #include <QGuiApplication>
-#include <QRegularExpression>
 #include <QImageReader>
 #include <QPainter>
 #include <QPainterPath>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QVarLengthArray>
 #include <algorithm>
@@ -42,11 +42,25 @@ inline QRectF deviceIndependentRect(const QImage &image)
 
 QRectF snapOutward(const QRectF &rect, qreal dpr)
 {
-    const qreal left = std::floor(rect.left() * dpr) / dpr;
-    const qreal top = std::floor(rect.top() * dpr) / dpr;
-    const qreal right = std::ceil(rect.right() * dpr) / dpr;
-    const qreal bottom = std::ceil(rect.bottom() * dpr) / dpr;
+    // Floating-point noise far below a device pixel is not content: an edge computed as
+    // 40.000000000001 must not grow the canvas by a whole pixel.
+    constexpr qreal noise = 1e-6;
+    const qreal left = std::floor(rect.left() * dpr + noise) / dpr;
+    const qreal top = std::floor(rect.top() * dpr + noise) / dpr;
+    const qreal right = std::ceil(rect.right() * dpr - noise) / dpr;
+    const qreal bottom = std::ceil(rect.bottom() * dpr - noise) / dpr;
     return QRectF(QPointF(left, top), QPointF(right, bottom));
+}
+
+// The canvas grown to contain bounds. A canvas that already contains them is kept exactly,
+// fractional edges and all (a rotated document has them), so content that fits never resizes it.
+QRectF growCanvas(const QRectF &canvas, const QRectF &bounds, qreal dpr)
+{
+    constexpr qreal noise = 1e-6;
+    if (canvas.adjusted(-noise, -noise, noise, noise).contains(bounds)) {
+        return canvas;
+    }
+    return snapOutward(canvas.united(bounds), dpr);
 }
 
 AnnotationDocument::AnnotationDocument(QObject *parent)
@@ -223,6 +237,8 @@ bool AnnotationDocumentPrivate::dropUncommittedState()
     const bool sessionChanged = transformActive || placementActive;
     creationInProgress = false;
     creationPlan = {};
+    // An eraser stroke in progress is never a layer: it simply ends (D26).
+    eraserStroke.reset();
     deferredJoinId = 0;
     groupTempItems.clear();
     transformActive = false;
@@ -274,12 +290,15 @@ std::optional<CanvasState> AnnotationDocumentPrivate::grownCanvasForItem(const H
     if (canvasRect.isEmpty() || !Traits::canBeVisible(item.traits()) || item.renderRect().isEmpty()) {
         return std::nullopt;
     }
-    // The canvas rect lives in transformed (rendered) coordinates; layers do not.
-    const auto grownRect = snapOutward(canvasRect.united(transform.mapRect(item.renderRect())), imageDpr);
-    if (grownRect == canvasRect) {
+    // The canvas rect lives in transformed (rendered) coordinates; layers do not. The canvas
+    // shown may already be grown by the session this item comes from (D34), so the result is
+    // judged against the committed canvas, which is what the recorded edit has to grow.
+    const auto &committed = history.canvasState();
+    const auto grownRect = growCanvas(committed.rect, transform.mapRect(item.renderRect()), imageDpr);
+    if (grownRect == committed.rect) {
         return std::nullopt;
     }
-    return CanvasState{grownRect, canvasBackground, imageDpr};
+    return CanvasState{grownRect, committed.background, committed.dpr};
 }
 
 void AnnotationDocumentPrivate::insertBaseLayer(const QImage &image, const QRectF &rect)
@@ -490,15 +509,21 @@ void AnnotationDocument::clearAnnotations()
     const auto keptBase = base ? std::make_shared<HistoryItem>(*base) : nullptr;
     const bool wasModified = d->history.isModified();
     const auto depthsBefore = std::pair{d->history.undoDepth(), d->history.redoDepth()};
+    // Growth a placement or transform showed was never recorded (D34): the cleared history
+    // starts from the committed canvas, not from the preview.
+    const auto committedCanvas = d->history.canvasState();
     Q_EMIT layersAboutToReset();
     const bool sessionChanged = d->dropUncommittedState();
     d->history.clearLists();
     // The canvas keeps its orientation; undoing a later rotation has to come back to it.
     d->historyBaseTransform = d->transform;
-    d->history.setCanvasState(d->canvasState());
+    d->history.setCanvasState(committedCanvas);
     if (keptBase) {
         d->history.layerStore().insert(0, keptBase);
     }
+    // Put the shown canvas back only once the stack is rebuilt, so a canvas change announces
+    // the cleared document once and the repaint below is not a second announcement.
+    d->syncCanvasToHistory(std::nullopt);
     d->tool->resetNumber();
     d->setSelection({}, true, true);
     Q_EMIT layersReset();
@@ -648,6 +673,12 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
             QTransform mapping;
             if (target.size() == 4 && QTransform::quadToQuad(source, target, mapping)) {
                 painter->save();
+                if (!committed && eraserStroke && creationInProgress && creationPlan.targetId == layers[index]->id) {
+                    // The eraser being drawn shows as a hole in its own target and nowhere else.
+                    QPainterPath kept;
+                    kept.addRect(geometry->path.boundingRect());
+                    painter->setClipPath(kept.subtracted(std::get<Traits::Stroke::Opt>(eraserStroke->traits())->path), Qt::IntersectClip);
+                }
                 painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
                 painter->setTransform(mapping, true);
                 painter->drawImage(sourceRect, image->pixels, image->pixels.rect());
@@ -701,7 +732,7 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
             painter->setPen(text->brush.color());
             painter->setFont(text->font);
             painter->setTransform(text->transform, true);
-            painter->drawText(text->layoutRect, text->textFlags(), text->text());
+            Traits::drawText(painter, *text);
             painter->restore();
         }
     }
@@ -732,19 +763,30 @@ QImage AnnotationDocument::annotationsImage() const
 
 QImage AnnotationDocument::renderToImage() const
 {
+    if (d->transformActive || d->placementActive || !d->groupTempItems.isEmpty()) {
+        // A cancelable preview is not part of the document yet, so an export taken in the middle
+        // of one must not contain it, nor the canvas growth it has shown so far (D34).
+        const auto &committed = d->history.canvasState();
+        auto image = defaultImage((committed.rect.size() * committed.dpr).toSize(), committed.dpr);
+        if (image.isNull()) {
+            return image;
+        }
+        image.fill(committed.background);
+        QMatrix4x4 committedTransform = d->transform;
+        const auto [dx, dy] = -d->invertedTransform.map(committed.rect.topLeft());
+        committedTransform.translate(dx, dy);
+        QPainter painter(&image);
+        painter.setTransform(committedTransform.toTransform());
+        d->paintAnnotations(&painter, d->invertedTransform.mapRect(committed.rect).toAlignedRect(), -1, 0, true);
+        painter.end();
+        return image;
+    }
     auto image = canvasBackgroundImage();
     if (image.isNull()) {
         return image;
     }
     QPainter painter(&image);
-    if (d->transformActive || d->placementActive || !d->groupTempItems.isEmpty()) {
-        // A cancelable preview is not part of the document yet, so an export taken in the middle
-        // of one must not contain it.
-        painter.setTransform(d->renderTransform.toTransform());
-        d->paintAnnotations(&painter, d->invertedTransform.mapRect(d->canvasRect).toAlignedRect(), -1, 0, true);
-    } else {
-        d->paintImageView(&painter, annotationsImage());
-    }
+    d->paintImageView(&painter, annotationsImage());
     painter.end();
     return image;
 }
@@ -785,7 +827,8 @@ LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targe
     d->tool->setType(AnnotationTool::SelectTool);
     const auto selectionBefore = d->selectionState();
     // D29 decides where an inserted image ends up before the image itself becomes the selection.
-    const auto plan = d->autoJoinEnabled ? d->resolvePaintTarget(false).value_or(AnnotationDocumentPrivate::PaintPlan{}) : AnnotationDocumentPrivate::PaintPlan{};
+    const auto plan =
+        d->autoJoinEnabled ? d->resolvePaintTarget(false).value_or(AnnotationDocumentPrivate::PaintPlan{}) : AnnotationDocumentPrivate::PaintPlan{};
 
     auto item = makeImageLayer(image, targetRect);
     const auto begun = d->beginPendingLayer(item, plan);
@@ -827,6 +870,7 @@ bool AnnotationDocumentPrivate::acceptPlacement()
             placed = false;
         }
     }
+    restoreCommittedCanvas();
     Q_EMIT q->transformActiveChanged();
     Q_EMIT q->selectionGeometryChanged();
     return placed;
@@ -842,9 +886,97 @@ void AnnotationDocumentPrivate::cancelPlacement()
     creationPlan = {};
     selectedItemWrapper->d->reset();
     popCurrentItem();
+    restoreCommittedCanvas();
     setSelection(placementSelectionBefore, true, true);
     Q_EMIT q->transformActiveChanged();
     Q_EMIT q->selectionGeometryChanged();
+}
+
+bool AnnotationDocumentPrivate::growCanvasToPreview()
+{
+    if (!transformActive || canvasRect.isEmpty()) {
+        return false;
+    }
+    QRectF bounds;
+    if (!groupTempItems.isEmpty()) {
+        for (const auto &item : std::as_const(groupTempItems)) {
+            bounds |= transform.mapRect(item->renderRect());
+        }
+    } else if (tempItem) {
+        bounds = transform.mapRect(tempItem->renderRect());
+    }
+    if (bounds.isEmpty()) {
+        return false;
+    }
+    // Only what is shown grows, and always from the committed canvas: a preview dragged back
+    // inside shrinks again, so the canvas shown is what Enter would record.
+    const auto grown = growCanvas(history.canvasState().rect, bounds, imageDpr);
+    if (grown == canvasRect) {
+        return true;
+    }
+    auto prepared = prepareCanvas({grown, canvasBackground, imageDpr});
+    if (!prepared) {
+        return false;
+    }
+    applyCanvas(std::move(*prepared));
+    // A preview is not an edit: the next edit still has to announce itself.
+    canvasAnnounced = false;
+    return true;
+}
+
+void AnnotationDocumentPrivate::restoreCommittedCanvas()
+{
+    if (canvasState() != history.canvasState()) {
+        syncCanvasToHistory(std::nullopt);
+        canvasAnnounced = false;
+    }
+}
+
+bool AnnotationDocument::growCanvasToSelection()
+{
+    return d->growCanvasToPreview();
+}
+
+bool AnnotationDocument::fitCanvasToLayer(LayerId id)
+{
+    const auto pending = d->history.pendingItem();
+    if (!d->placementActive || !pending || pending->id != id) {
+        return false;
+    }
+    return d->growCanvasToPreview();
+}
+
+bool AnnotationDocument::scaleLayerToCanvas(LayerId id)
+{
+    const auto pending = d->history.pendingItem();
+    if (!d->placementActive || !pending || pending->id != id || !d->tempItem) {
+        return false;
+    }
+    // Fitted to the committed canvas, so a fit shown earlier is taken back, and in rendered
+    // coordinates, so a rotated document is fitted to the canvas as shown rather than to its
+    // bounds in layer coordinates.
+    d->restoreCommittedCanvas();
+    const auto canvas = d->history.canvasState().rect;
+    const auto bounds = d->transform.mapRect(Traits::geometryPathBounds(d->tempItem->traits()));
+    if (bounds.isEmpty() || canvas.isEmpty()) {
+        return false;
+    }
+    // Uniformly, and only ever down: an image that already fits keeps its pixels 1:1. One exact
+    // transform from the current bounds to the fitted ones, so no rounding can leave an edge a
+    // hair outside the canvas and grow it by a pixel when the placement is accepted.
+    const qreal factor = std::min({1.0, canvas.width() / bounds.width(), canvas.height() / bounds.height()});
+    const QSizeF size = bounds.size() * factor;
+    const QPointF topLeft{std::clamp(bounds.left(), canvas.left(), std::max(canvas.left(), canvas.right() - size.width())),
+                          std::clamp(bounds.top(), canvas.top(), std::max(canvas.top(), canvas.bottom() - size.height()))};
+    const auto rendered =
+        QTransform::fromTranslate(-bounds.left(), -bounds.top()) * QTransform::fromScale(factor, factor) * QTransform::fromTranslate(topLeft.x(), topLeft.y());
+    // The same fit expressed in layer coordinates: into the rendered space, fit, and back.
+    const auto toRendered = d->transform.toTransform();
+    const auto fitted = toRendered * rendered * toRendered.inverted();
+    if (!fitted.isIdentity()) {
+        d->selectedItemWrapper->d->applyPreview(fitted, QMatrix4x4(fitted));
+    }
+    return true;
 }
 
 bool AnnotationDocument::placementActive() const
@@ -1025,6 +1157,117 @@ std::optional<AnnotationDocumentPrivate::PaintPlan> AnnotationDocumentPrivate::r
     return PaintPlan{PaintPlan::NewPaintLayer, 0};
 }
 
+std::optional<AnnotationDocumentPrivate::PaintPlan> AnnotationDocumentPrivate::resolveEraseTarget()
+{
+    const auto &store = history.layerStore();
+    if (explicitSelection && primaryId && store.find(primaryId)) {
+        // An explicit choice is judged exactly as it is for paint.
+        return resolvePaintTarget(true);
+    }
+    const auto &layers = store.layers();
+    for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
+        const auto &layer = *it;
+        if (layer && layer->kind == LayerKind::Raster && !layer->hidden && !contentLocked(*layer)) {
+            return PaintPlan{PaintPlan::Into, layer->id};
+        }
+    }
+    Q_EMIT q->paintRejected(0, AnnotationDocument::NoRasterLayer);
+    return std::nullopt;
+}
+
+void AnnotationDocumentPrivate::beginErase(const QPointF &point)
+{
+    const auto plan = resolveEraseTarget();
+    if (!plan) {
+        return;
+    }
+    auto stroke = std::make_shared<HistoryItem>();
+    std::get<Traits::Geometry::Opt>(stroke->traits()).emplace(Traits::minPath(QPainterPath{point}));
+    std::get<Traits::Interactive::Opt>(stroke->traits()).emplace(QPainterPath{point});
+    std::get<Traits::Visual::Opt>(stroke->traits()).emplace(QRectF{point, point});
+    auto pen = Traits::Stroke::defaultPen();
+    pen.setBrush(Qt::black);
+    pen.setWidthF(tool->strokeWidth());
+    std::get<Traits::Stroke::Opt>(stroke->traits()).emplace(pen);
+    Traits::initOptTuple(stroke->traits());
+    eraserStroke = stroke;
+    creationTool = AnnotationTool::EraserTool;
+    creationStart = point;
+    creationPlan = *plan;
+    creationInProgress = true;
+    setRepaintRegion(stroke->renderRect());
+}
+
+bool AnnotationDocumentPrivate::finishErase(LayerId targetId)
+{
+    const auto stroke = std::exchange(eraserStroke, {});
+    if (!stroke) {
+        return false;
+    }
+    setRepaintRegion(stroke->renderRect());
+    const auto &store = history.layerStore();
+    const auto target = store.find(targetId);
+    // The target could have been hidden or locked while the stroke was drawn.
+    if (!target || target->hidden || contentLocked(*target) || !stroke->renderRect().intersects(target->renderRect())) {
+        return false;
+    }
+    const auto &image = std::get<Traits::Image::Opt>(target->traits());
+    const auto &geometry = std::get<Traits::Geometry::Opt>(target->traits());
+    const auto &strokeTrait = std::get<Traits::Stroke::Opt>(stroke->traits());
+    if (!image || !geometry || image->pixels.isNull() || !strokeTrait) {
+        // An empty paint layer has no pixels to take away.
+        return false;
+    }
+    // The same quad mapping that draws the layer, inverted, takes the stroke into its pixels,
+    // whatever transform the layer carries; its geometry stays exactly where it is.
+    auto quad = geometry->path.toFillPolygon();
+    if (quad.size() == 5 && quad.front() == quad.back()) {
+        quad.removeLast();
+    }
+    const QRectF sourceRect{{}, image->pixels.deviceIndependentSize()};
+    const QPolygonF source{{sourceRect.topLeft(), sourceRect.topRight(), sourceRect.bottomRight(), sourceRect.bottomLeft()}};
+    QTransform mapping;
+    if (quad.size() != 4 || !QTransform::quadToQuad(source, quad, mapping) || !mapping.isInvertible()) {
+        return false;
+    }
+    // Clearing needs an alpha channel QPainter can write: an opaque screenshot would turn black
+    // instead, and QPainter cannot paint into paletted or 1-bit images at all.
+    QImage pixels = image->pixels;
+    switch (pixels.format()) {
+    case QImage::Format_ARGB32:
+    case QImage::Format_ARGB32_Premultiplied:
+    case QImage::Format_RGBA8888:
+    case QImage::Format_RGBA8888_Premultiplied:
+    case QImage::Format_RGBA64:
+    case QImage::Format_RGBA64_Premultiplied:
+        break;
+    default:
+        pixels = pixels.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        break;
+    }
+    if (pixels.isNull()) {
+        return false;
+    }
+    QPainter painter(&pixels);
+    if (!painter.isActive()) {
+        return false;
+    }
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setCompositionMode(QPainter::CompositionMode_Clear);
+    painter.setTransform(mapping.inverted());
+    painter.fillPath(strokeTrait->path, Qt::black);
+    painter.end();
+
+    HistoryItem after = *target;
+    std::get<Traits::Image::Opt>(after.traits())->pixels = pixels;
+    HistoryTransaction transaction;
+    transaction.item = target;
+    transaction.selectionBefore = selectionState();
+    transaction.selectionAfter = transaction.selectionBefore;
+    transaction.deltas.append(UpdateLayer{*target, after, store.indexOf(targetId)});
+    return commitTransaction(std::move(transaction));
+}
+
 QString AnnotationDocumentPrivate::nextPaintLabel() const
 {
     static const QRegularExpression pattern(QStringLiteral("^Paint (\\d+)$"));
@@ -1154,7 +1397,8 @@ bool AnnotationDocumentPrivate::commitTransaction(HistoryTransaction transaction
     // recorded history and the canvas can never disagree.
     std::optional<PreparedCanvas> prepared;
     for (const auto &delta : std::as_const(transaction.deltas)) {
-        if (const auto *resize = std::get_if<ResizeCanvas>(&delta)) {
+        // The session may already show exactly this canvas (D34); it is not allocated twice.
+        if (const auto *resize = std::get_if<ResizeCanvas>(&delta); resize && resize->after != canvasState()) {
             prepared = prepareCanvas(resize->after);
             if (!prepared) {
                 return false;
@@ -1178,7 +1422,9 @@ bool AnnotationDocumentPrivate::commitTransaction(HistoryTransaction transaction
     return true;
 }
 
-bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requestedPlan, const std::optional<CanvasState> &canvas, const std::optional<SelectionState> &selectionAfter)
+bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requestedPlan,
+                                                      const std::optional<CanvasState> &canvas,
+                                                      const std::optional<SelectionState> &selectionAfter)
 {
     const auto pending = history.pendingItem();
     if (!pending) {
@@ -1202,7 +1448,7 @@ bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requested
 
     // Whatever the plan, growing the canvas is part of the same edit, allocated up front.
     std::optional<PreparedCanvas> prepared;
-    if (canvas) {
+    if (canvas && *canvas != canvasState()) {
         prepared = prepareCanvas(*canvas);
         if (!prepared) {
             return fail();
@@ -1250,7 +1496,7 @@ bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requested
         transaction.selectionAfter = selectionAfter ? selectionAfter : transaction.selectionBefore;
         transaction.deltas.append(std::move(*change));
         if (canvas) {
-            transaction.deltas.append(ResizeCanvas{canvasState(), *canvas});
+            transaction.deltas.append(ResizeCanvas{history.canvasState(), *canvas});
         }
         result = history.commit(std::move(transaction));
         if (!result.undoListChanged) {
@@ -1595,6 +1841,11 @@ void AnnotationDocument::beginItem(const QPointF &point)
     }
 
     const auto toolType = d->tool->type();
+    if (toolType == AnnotationTool::EraserTool) {
+        // An eraser stroke is never a layer: it only takes pixels out of its target.
+        d->beginErase(point);
+        return;
+    }
     const bool strokeTool = isAnyOfToolType(toolType, AnnotationTool::FreehandTool, AnnotationTool::HighlighterTool);
     // D26/D28: raster tools paint, except that editable strokes were asked for explicitly.
     const bool paints = d->tool->isRasterTool() && !(strokeTool && d->strokesAsLayers);
@@ -1638,6 +1889,9 @@ void AnnotationDocument::beginItem(const QPointF &point)
         break;
     case RectangleTool:
         temp.kind = LayerKind::Rectangle;
+        break;
+    case DiamondTool:
+        temp.kind = LayerKind::Diamond;
         break;
     case EllipseTool:
         temp.kind = LayerKind::Ellipse;
@@ -1692,7 +1946,8 @@ void AnnotationDocument::beginItem(const QPointF &point)
         std::get<Traits::Text::Opt>(temp.traits()).emplace(d->tool->number(), d->tool->fontColor(), d->tool->font());
         d->tool->setNumber(d->tool->number() + 1);
     } else if (toolType == TextTool) {
-        std::get<Traits::Text::Opt>(temp.traits()).emplace(QString{}, d->tool->fontColor(), d->tool->font());
+        auto &text = std::get<Traits::Text::Opt>(temp.traits()).emplace(QString{}, d->tool->fontColor(), d->tool->font());
+        text.orientation = d->tool->textOrientation() == AnnotationTool::VerticalText ? Traits::Text::Vertical : Traits::Text::Horizontal;
     }
 
     Traits::initOptTuple(temp.traits());
@@ -1722,23 +1977,26 @@ void AnnotationDocument::beginItem(const QPointF &point)
 
 void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions options)
 {
-    const auto currentItem = d->history.pendingItem();
-    const bool isSelected = currentItem && d->selectedItemWrapper->d->selectedItem.lock() == currentItem;
+    // The eraser's stroke is not a layer, so it is neither pending nor selected.
+    const bool erasing = d->creationTool == AnnotationTool::EraserTool;
+    const auto currentItem = erasing ? d->eraserStroke : d->history.pendingItem();
+    const bool isSelected = !erasing && currentItem && d->selectedItemWrapper->d->selectedItem.lock() == currentItem;
     const auto &item = isSelected ? d->tempItem : currentItem;
     if (!d->creationInProgress || !item || !Traits::canBeVisible(item->traits())) {
         return;
     }
 
     // Moving the gesture's own geometry changes nothing underneath it, so effects keep their
-    // sampled backdrop while it is dragged out.
-    d->holdBackdropRevision = true;
+    // sampled backdrop while it is dragged out. Erasing does change what lies under them.
+    d->holdBackdropRevision = !erasing;
     d->setRepaintRegion(item->renderRect());
     auto &geometry = std::get<Traits::Geometry::Opt>(item->traits());
     auto &path = geometry->path;
     const auto toolType = d->creationTool;
     switch (toolType) {
     case AnnotationTool::FreehandTool:
-    case AnnotationTool::HighlighterTool: {
+    case AnnotationTool::HighlighterTool:
+    case AnnotationTool::EraserTool: {
         const auto lastIndex = path.elementCount() - 1;
         const auto lastElement = path.elementAt(lastIndex);
         if (options & ContinueOption::Snap) {
@@ -1786,6 +2044,7 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
         }
     } break;
     case AnnotationTool::RectangleTool:
+    case AnnotationTool::DiamondTool:
     case AnnotationTool::EllipseTool:
     case AnnotationTool::BlurTool:
     case AnnotationTool::PixelateTool: {
@@ -1801,6 +2060,14 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
         path.clear();
         if (toolType == AnnotationTool::EllipseTool) {
             path.addEllipse(rect);
+        } else if (toolType == AnnotationTool::DiamondTool) {
+            const auto bounds = rect.normalized();
+            const QPointF centre = bounds.center();
+            path.moveTo(centre.x(), bounds.top());
+            path.lineTo(bounds.right(), centre.y());
+            path.lineTo(centre.x(), bounds.bottom());
+            path.lineTo(bounds.left(), centre.y());
+            path.closeSubpath();
         } else {
             path.addRect(rect);
         }
@@ -1850,6 +2117,10 @@ void AnnotationDocument::finishItem()
     const auto toolType = d->creationTool;
     const auto plan = d->creationPlan;
     d->creationPlan = {};
+    if (toolType == AnnotationTool::EraserTool) {
+        d->finishErase(plan.targetId);
+        return;
+    }
     const auto pending = d->history.pendingItem();
     if (!pending) {
         return;
@@ -2337,7 +2608,7 @@ static bool commitTemporaryItems(AnnotationDocumentPrivate *d)
     HistoryTransaction transaction;
     transaction.selectionBefore = selection;
     transaction.selectionAfter = selection;
-    QRectF grown = d->canvasRect;
+    QRectF grown = d->history.canvasState().rect;
     for (auto it = temps.cbegin(); it != temps.cend(); ++it) {
         d->setRepaintRegion((*it)->renderRect());
         const auto before = store.find(it.key());
@@ -2360,9 +2631,10 @@ static bool commitTemporaryItems(AnnotationDocumentPrivate *d)
     if (transaction.deltas.isEmpty()) {
         return false;
     }
-    const auto grownRect = snapOutward(grown, d->imageDpr);
-    if (grownRect != d->canvasRect) {
-        transaction.deltas.append(ResizeCanvas{d->canvasState(), {grownRect, d->canvasBackground, d->imageDpr}});
+    const auto grownRect = growCanvas(d->history.canvasState().rect, grown, d->imageDpr);
+    const auto &committed = d->history.canvasState();
+    if (grownRect != committed.rect) {
+        transaction.deltas.append(ResizeCanvas{committed, {grownRect, committed.background, committed.dpr}});
     }
     // Moving a layer outside the selection (Shift+right drag) leaves the selection untouched;
     // moving selected layers re-arms the selection wrapper on their new geometry.
@@ -2460,15 +2732,19 @@ bool AnnotationDocument::commitSelectionTransform()
         // A single layer's session lives in the selection wrapper; an ordinary move in progress
         // is the viewport's to finish.
         const auto committed = d->selectedItemWrapper->commitChanges();
+        // Growth shown during the session is kept only if the edit recorded it.
+        d->restoreCommittedCanvas();
         if (committed) {
             Q_EMIT selectionGeometryChanged();
         }
         return committed;
     }
     if (!d->discardPendingScaffolding()) {
+        d->restoreCommittedCanvas();
         return false;
     }
     const bool committed = commitTemporaryItems(d.get());
+    d->restoreCommittedCanvas();
     Q_EMIT selectionGeometryChanged();
     return committed;
 }
@@ -2493,6 +2769,7 @@ void AnnotationDocument::cancelSelectionTransform()
     d->selectedItemWrapper->d->reset();
     d->selectedItemWrapper->d->setSelectedItem(d->history.layerStore().find(d->primaryId));
     d->transformActive = false;
+    d->restoreCommittedCanvas();
     Q_EMIT transformActiveChanged();
     Q_EMIT selectionGeometryChanged();
 }
@@ -2682,7 +2959,9 @@ LayerId AnnotationDocument::createRasterLayer()
     return layer->id;
 }
 
-bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas, const std::optional<QMatrix4x4> &newTransform)
+bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item,
+                                        const std::optional<CanvasState> &canvas,
+                                        const std::optional<QMatrix4x4> &newTransform)
 {
     if (!discardPendingScaffolding()) {
         return false;
@@ -2861,6 +3140,7 @@ void SelectedItemWrapperPrivate::notifyAllProperties()
     Q_EMIT q->geometryPathChanged();
     Q_EMIT q->mousePathChanged();
     Q_EMIT q->transformChanged();
+    Q_EMIT q->textOrientationChanged();
 }
 
 bool SelectedItemWrapperPrivate::canEditProperties() const
@@ -2883,23 +3163,32 @@ void SelectedItemWrapper::applyTransform(const QMatrix4x4 &matrix)
     if (!selectedItem || !temp || matrix.isIdentity() || !d->canEditProperties() || selectedItem->hidden) {
         return;
     }
-    d->document->d->setRepaintRegion(temp->renderRect());
     auto appliedTransform = matrix.toTransform();
     if (appliedTransform.type() != QTransform::TxTranslate) {
         const auto [ox, oy] = Traits::geometryPathBounds(temp->traits()).center();
         appliedTransform *= QTransform::fromTranslate(ox, oy);
         appliedTransform.translate(-ox, -oy);
     }
-    transformPreview(appliedTransform, temp->traits());
+    d->applyPreview(appliedTransform, matrix);
+}
+
+void SelectedItemWrapperPrivate::applyPreview(const QTransform &applied, const QMatrix4x4 &matrix)
+{
+    auto &temp = document->d->tempItem;
+    if (selectedItem.expired() || !temp || !canEditProperties()) {
+        return;
+    }
+    document->d->setRepaintRegion(temp->renderRect());
+    transformPreview(applied, temp->traits());
     // NOTE: the order of arguments for operator* is important.
     // With a different order, the wrong scale/shear would be applied to translations.
-    d->transform = d->transform * matrix;
-    d->transform.optimize();
-    d->document->d->setRepaintRegion(temp->renderRect());
-    Q_EMIT transformChanged();
-    Q_EMIT geometryPathChanged();
-    Q_EMIT mousePathChanged();
-    Q_EMIT d->document->selectionGeometryChanged();
+    transform = transform * matrix;
+    transform.optimize();
+    document->d->setRepaintRegion(temp->renderRect());
+    Q_EMIT q->transformChanged();
+    Q_EMIT q->geometryPathChanged();
+    Q_EMIT q->mousePathChanged();
+    Q_EMIT document->selectionGeometryChanged();
 }
 
 bool SelectedItemWrapper::commitChanges()
@@ -3304,6 +3593,62 @@ QMatrix4x4 SelectedItemWrapper::textTransform() const
     }
     const auto &text = std::get<Traits::Text::Opt>(temp->traits());
     return text ? QMatrix4x4(text->transform) : QMatrix4x4{};
+}
+
+// The string text of the wrapped preview, or null when it is not a string.
+static const Traits::Text *wrappedString(const HistoryItem::shared_ptr &temp)
+{
+    if (!temp) {
+        return nullptr;
+    }
+    const auto &text = std::get<Traits::Text::Opt>(temp->traits());
+    return text && text->index() == Traits::Text::String ? &*text : nullptr;
+}
+
+AnnotationTool::TextOrientation SelectedItemWrapper::textOrientation() const
+{
+    const auto *text = d->options.testFlag(AnnotationTool::TextOption) ? wrappedString(d->document->d->tempItem) : nullptr;
+    return text && text->orientation == Traits::Text::Vertical ? AnnotationTool::VerticalText : AnnotationTool::HorizontalText;
+}
+
+void SelectedItemWrapper::setTextOrientation(AnnotationTool::TextOrientation orientation)
+{
+    auto &temp = d->document->d->tempItem;
+    if (!d->options.testFlag(AnnotationTool::TextOption) || !temp || !d->canEditProperties() || textOrientation() == orientation) {
+        return;
+    }
+    auto &text = std::get<Traits::Text::Opt>(temp->traits());
+    d->document->d->setRepaintRegion(temp->renderRect());
+    text->orientation = orientation == AnnotationTool::VerticalText ? Traits::Text::Vertical : Traits::Text::Horizontal;
+    Traits::reInitTraits(temp->traits());
+    d->document->d->setRepaintRegion(temp->renderRect());
+    Q_EMIT textOrientationChanged();
+    Q_EMIT geometryPathChanged();
+    Q_EMIT mousePathChanged();
+    Q_EMIT d->document->selectionGeometryChanged();
+}
+
+int SelectedItemWrapper::textPositionAt(const QPointF &point) const
+{
+    const auto *text = wrappedString(d->document->d->tempItem);
+    return text ? Traits::verticalTextLayout(text->font, text->text()).positionAt(point) : 0;
+}
+
+QRectF SelectedItemWrapper::textCursorRectangle(int position) const
+{
+    const auto *text = wrappedString(d->document->d->tempItem);
+    return text ? Traits::verticalTextLayout(text->font, text->text()).cursorRect(position) : QRectF{};
+}
+
+QVariantList SelectedItemWrapper::textSelectionRectangles(int start, int end) const
+{
+    QVariantList result;
+    if (const auto *text = wrappedString(d->document->d->tempItem)) {
+        for (const auto &rect : Traits::verticalTextLayout(text->font, text->text()).selectionRects(start, end)) {
+            result.append(rect);
+        }
+    }
+    return result;
 }
 
 QDebug operator<<(QDebug debug, const SelectedItemWrapper *wrapper)

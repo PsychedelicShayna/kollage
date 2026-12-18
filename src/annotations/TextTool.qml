@@ -80,20 +80,94 @@ AnimatedLoader {
             restoreMode: Binding.RestoreNone
             when: root.shouldShow
         }
+        // D35: vertical text is laid out by the document, not by this TextArea, which still
+        // receives the input. Caret, selection and pointer use the document's own layout.
+        readonly property bool vertical: root.shouldShow
+            && root.document.selectedItem.textOrientation === AnnotationTool.VerticalText
+        // Re-evaluated whenever the wrapped text, its font or orientation change.
+        function verticalLayoutRevision(): var {
+            return root.shouldShow ? [root.document.selectedItem.text, root.document.selectedItem.font, vertical] : []
+        }
+        readonly property rect verticalCursor: {
+            verticalLayoutRevision()
+            return vertical ? root.document.selectedItem.textCursorRectangle(cursorPosition) : Qt.rect(0, 0, 0, 0)
+        }
+        function moveVertically(position: int, select: bool): void {
+            if (select) {
+                moveCursorSelection(position, TextEdit.SelectCharacters)
+            } else {
+                cursorPosition = position
+            }
+        }
         // The loader can remain visible while fading out; stop accepting input immediately.
         enabled: root.shouldShow
         focus: true
-        selectByMouse: true
-        selectionColor: palette.highlight
-        selectedTextColor: palette.highlightedText
+        selectByMouse: !vertical
+        selectionColor: vertical ? "transparent" : palette.highlight
+        selectedTextColor: vertical ? "transparent" : palette.highlightedText
         cursorPosition: {
             const mapped = mapFromItem(root.viewport, root.viewport.pressPosition)
-            return positionAt(mapped.x, mapped.y)
+            return vertical ? root.document.selectedItem.textPositionAt(mapped) : positionAt(mapped.x, mapped.y)
+        }
+        Keys.onPressed: (event) => {
+            if (!vertical) {
+                return
+            }
+            const select = (event.modifiers & Qt.ShiftModifier) !== 0
+            const cell = verticalCursor
+            // Probe the middle of the target column: its left edge, computed as c * columnWidth,
+            // can round to just below the boundary and land in the column before it.
+            const middle = cell.x + cell.width / 2
+            let target
+            switch (event.key) {
+            case Qt.Key_Up: target = Qt.point(middle, cell.y - cell.height); break
+            case Qt.Key_Down: target = Qt.point(middle, cell.y + cell.height); break
+            case Qt.Key_Left: target = Qt.point(middle - cell.width, cell.y); break
+            case Qt.Key_Right: target = Qt.point(middle + cell.width, cell.y); break
+            default: return
+            }
+            moveVertically(root.document.selectedItem.textPositionAt(target), select)
+            event.accepted = true
+        }
+        Repeater {
+            model: {
+                textField.verticalLayoutRevision()
+                return textField.vertical && textField.selectionStart !== textField.selectionEnd
+                    ? root.document.selectedItem.textSelectionRectangles(textField.selectionStart, textField.selectionEnd) : []
+            }
+            delegate: Rectangle {
+                required property rect modelData
+                x: modelData.x
+                y: modelData.y
+                width: modelData.width
+                height: modelData.height
+                color: textField.palette.highlight
+                opacity: 0.4
+            }
+        }
+        MouseArea {
+            // Left presses and drags only; the context menu still reaches the TextArea.
+            anchors.fill: parent
+            enabled: textField.vertical
+            acceptedButtons: Qt.LeftButton
+            cursorShape: Qt.IBeamCursor
+            onPressed: (mouse) => {
+                textField.forceActiveFocus(Qt.MouseFocusReason)
+                textField.cursorPosition = root.document.selectedItem.textPositionAt(Qt.point(mouse.x, mouse.y))
+            }
+            onPositionChanged: (mouse) => {
+                if (pressed) {
+                    textField.moveVertically(root.document.selectedItem.textPositionAt(Qt.point(mouse.x, mouse.y)), true)
+                }
+            }
         }
         cursorDelegate: Item {
             id: cursor
             visible: textField.cursorVisible
+            readonly property real thickness: Utils.clamp(Utils.dprRound(Math.max(1, fontMetrics.xHeight / 12), Screen.devicePixelRatio),
+                                                          1 / Screen.devicePixelRatio) / root.viewport.scale
             Rectangle {
+                visible: !textField.vertical
                 // prevent the cursor from overlapping with the background
                 x: {
                     const atStart = textField.cursorPosition === 0;
@@ -106,9 +180,17 @@ AnimatedLoader {
                     return 0;
                 }
                 // Ensure cursor is at least 1 physical pixel thick
-                width: Utils.clamp(Utils.dprRound(Math.max(1, fontMetrics.xHeight / 12), Screen.devicePixelRatio),
-                                   1 / Screen.devicePixelRatio) / root.viewport.scale
+                width: cursor.thickness
                 height: parent.height
+                color: Qt.rgba(textField.textColor.r, textField.textColor.g, textField.textColor.b, 1)
+            }
+            Rectangle {
+                // The caret of vertical text runs across its column, at the top of its cell.
+                visible: textField.vertical
+                x: textField.verticalCursor.x - cursor.x
+                y: textField.verticalCursor.y - cursor.y
+                width: textField.verticalCursor.width
+                height: cursor.thickness
                 color: Qt.rgba(textField.textColor.r, textField.textColor.g, textField.textColor.b, 1)
             }
             Connections {
