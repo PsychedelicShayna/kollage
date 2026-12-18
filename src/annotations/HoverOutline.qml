@@ -3,7 +3,7 @@
  */
 
 import QtQuick
-import org.kde.kquickimageeditor
+import org.kollage
 import 'private' as P
 
 Loader {
@@ -17,9 +17,10 @@ Loader {
     visible: enabled
     sourceComponent: P.DashedOutline {
         id: outline
-        // Not animated because of scaling/flickering issues when the path becomes empty
+        // Not animated because of scaling/flickering issues when the path becomes empty.
+        // Identity, not shape, decides: duplicated or aligned layers share an outline exactly.
         visible: !root.hidden && !root.viewport.hoveredMousePath.empty
-            && root.viewport.hoveredMousePath.boundingRect !== root.document.selectedItem.mousePath.boundingRect
+            && root.document.selectedLayerIds.indexOf(root.viewport.hoveredLayerId) < 0
         // These shapes can be complex and don't need to synchronize with any other visuals,
         // so they don't need to be synchronous.
         asynchronous: true

@@ -21,7 +21,7 @@
 using namespace Qt::StringLiterals;
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype Utils
  */
 class Utils : public QObject
@@ -132,9 +132,8 @@ public:
         } else if ((portrait && !hEdge) || (vEdge)) {
             size = {std::abs(size.height()) * ratio * std::copysign(1.0, size.width()), size.height()};
         } else if (square) {
-            auto w = std::abs(std::sqrt(rect.width() * rect.height() / ratio));
-            auto h = std::abs(std::sqrt(rect.width() * rect.height() * ratio));
-            size = {w * std::copysign(1.0, size.width()), h * std::copysign(1.0, size.height())};
+            const auto side = std::sqrt(std::abs(rect.width() * rect.height()));
+            size = {std::copysign(side, size.width()), std::copysign(side, size.height())};
         }
         auto wdiff = size.width() - rect.width();
         auto hdiff = size.height() - rect.height();
@@ -157,9 +156,11 @@ public:
         if (ratio <= 0) {
             return rect;
         }
-        auto w = std::sqrt(rect.width() * rect.height() * ratio);
-        auto h = std::sqrt(rect.width() * rect.height() / ratio);
-        return {rect.x(), rect.y(), w, h};
+        const auto area = std::abs(rect.width() * rect.height());
+        const auto w = std::sqrt(area * ratio);
+        const auto h = std::sqrt(area / ratio);
+        // Keep the press point as the origin of the signed drag rectangle.
+        return {rect.x(), rect.y(), std::copysign(w, rect.width()), std::copysign(h, rect.height())};
     }
 
     /*!
@@ -193,14 +194,18 @@ public:
 
         auto &geometryTrait = std::get<Traits::Geometry::Opt>(traits);
         auto &visualTrait = std::get<Traits::Visual::Opt>(traits);
-        QImage shadow(visualTrait->rect.size().toSize() * devicePixelRatio, QImage::Format_RGBA8888_Premultiplied);
+        const auto pixelSize = visualTrait->rect.size() * devicePixelRatio;
+        QImage shadow(qCeil(pixelSize.width()), qCeil(pixelSize.height()), QImage::Format_RGBA8888_Premultiplied);
+        if (shadow.isNull()) {
+            return {};
+        }
+        shadow.setDevicePixelRatio(devicePixelRatio);
         shadow.fill(Qt::transparent);
         QPainter p(&shadow);
         p.setRenderHint(QPainter::Antialiasing);
         p.setCompositionMode(QPainter::CompositionMode_Source);
         p.setPen(Qt::NoPen);
         p.setBrush(Qt::NoBrush);
-        p.scale(devicePixelRatio, devicePixelRatio);
         p.translate(-visualTrait->rect.topLeft() //
                     + QPointF{Traits::Shadow::xOffset, Traits::Shadow::yOffset});
 
@@ -238,7 +243,8 @@ public:
             // Color emojis don't get semi-transparent shadows with a semi-transparent pen.
             // setOpacity disables sub-pixel text antialiasing, but we don't need sub-pixel AA here.
             p.setOpacity(alpha * textTrait->brush.color().alphaF());
-            p.drawText(geometryTrait->path.boundingRect(), textTrait->textFlags(), textTrait->text());
+            p.setTransform(textTrait->transform, true);
+            Traits::drawText(&p, *textTrait);
         }
         p.end();
         const int radius = qRound(Traits::Shadow::radius * devicePixelRatio);
@@ -278,21 +284,25 @@ public:
      *
      * The \a document should be the AnnotationDocument with the item being transformed.
      */
-    Q_INVOKABLE static inline QVariantMap handleResizeProperties(qreal dx, qreal dy, int edges, AnnotationDocument *document)
+    Q_INVOKABLE static inline QVariantMap
+    handleResizeProperties(qreal dx, qreal dy, int edges, AnnotationDocument *document, bool preserveAspectRatio = false, bool centerResize = false)
     {
         Q_ASSERT(document != nullptr);
-        // The document can be rotated
-        const auto &documentTransform = document->transform();
-        auto delta = documentTransform.map(QPointF{dx, dy});
+        // The document can be rotated or mirrored. Only its linear part relates a document vector
+        // to the vector the user sees.
+        QMatrix4x4 linear = document->transform();
+        linear.setColumn(3, {0, 0, 0, 1});
+        auto delta = linear.map(QPointF{dx, dy});
         if ((!std::isfinite(delta.x()) || delta.x() == 0) && (!std::isfinite(delta.y()) || delta.y() == 0)) {
             return {};
         }
+        if (centerResize) {
+            // Both opposite edges move, so the grabbed edge follows the pointer only if the size
+            // changes by twice the pointer's movement.
+            delta *= 2;
+        }
 
-        const auto pathSize = [&]() -> QSizeF {
-            const auto rect = document->selectedItemWrapper()->geometryPath().boundingRect();
-            const auto size = documentTransform.map(QPointF{rect.width(), rect.height()});
-            return {std::abs(size.x()), std::abs(size.y())};
-        }();
+        const auto pathSize = linear.mapRect(document->selectionGeometryBounds()).size();
         const bool leftEdge = (edges & Qt::LeftEdge) != 0;
         const bool rightEdge = (edges & Qt::RightEdge) != 0;
         const bool topEdge = (edges & Qt::TopEdge) != 0;
@@ -342,16 +352,30 @@ public:
         if (!std::isfinite(yScale) || yScale == 0) {
             yScale = 1;
         }
-        // The matrix to be sent as an argument.
-        QMatrix4x4 matrix;
-        // Put the translation first to avoid scaling it
-        delta = documentTransform.inverted().map(delta);
-        matrix.translate(delta.x(), delta.y());
-        QTransform scaleTransform;
-        const auto radianZRotation = std::atan2(documentTransform(1,0), documentTransform(0,0));
-        scaleTransform.rotateRadians(radianZRotation);
-        const auto rotatedScale = scaleTransform.map(QPointF(xScale, yScale));
-        matrix.scale(rotatedScale.x(), rotatedScale.y());
+        if (preserveAspectRatio) {
+            if (xScale == 1) {
+                xScale = yScale;
+            } else if (yScale == 1 || std::abs(xScale - 1) >= std::abs(yScale - 1)) {
+                yScale = xScale;
+            } else {
+                xScale = yScale;
+            }
+            delta.rx() = leftEdge ? (pathSize.width() - pathSize.width() * xScale) / 2 : rightEdge ? -(pathSize.width() - pathSize.width() * xScale) / 2 : 0;
+            delta.ry() = topEdge ? (pathSize.height() - pathSize.height() * yScale) / 2
+                : bottomEdge     ? -(pathSize.height() - pathSize.height() * yScale) / 2
+                                 : 0;
+        }
+        if (centerResize) {
+            delta = {};
+        }
+        // The handle works in what the user sees (the document as rendered), so the scale and
+        // translation above are along the rendered axes. Conjugating them with the linear part of
+        // the document transform expresses the same change in document coordinates; rotating the
+        // pair of factors instead would reflect the item under a mirror or a quarter turn.
+        QMatrix4x4 viewChange;
+        viewChange.translate(delta.x(), delta.y());
+        viewChange.scale(xScale, yScale);
+        const QMatrix4x4 matrix = linear.inverted() * viewChange * linear;
         return {{u"edges"_s, edges}, {u"matrix"_s, matrix}};
     }
 };

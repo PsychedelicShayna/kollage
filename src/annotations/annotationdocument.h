@@ -7,7 +7,9 @@
 #pragma once
 
 #include "annotationtool.h"
+#include "layerstore.h"
 
+#include "kollage_export.h"
 #include <QColor>
 #include <QFont>
 #include <QImage>
@@ -15,7 +17,6 @@
 #include <QObject>
 #include <QVariant>
 #include <qqmlregistration.h>
-#include "kquickimageeditor_export.h"
 
 class AnnotationDocumentPrivate;
 class SelectedItemWrapperPrivate;
@@ -25,7 +26,7 @@ class AnnotationViewport;
 class QPainter;
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype AnnotationDocument
  * \brief This class is used to render an image with annotations.
  *
@@ -37,7 +38,7 @@ class QPainter;
  *
  * There can be any amount of clients sharing the same AnnotationDocument.
  */
-class KQUICKIMAGEEDITOR_EXPORT AnnotationDocument : public QObject
+class KOLLAGE_EXPORT AnnotationDocument : public QObject
 {
     Q_OBJECT
     QML_ELEMENT
@@ -50,6 +51,20 @@ class KQUICKIMAGEEDITOR_EXPORT AnnotationDocument : public QObject
      * \qmlproperty SelectedItemWrapper AnnotationDocument::selectedItem
      */
     Q_PROPERTY(SelectedItemWrapper *selectedItem READ selectedItemWrapper NOTIFY selectedItemWrapperChanged)
+    Q_PROPERTY(QVariantList selectedLayerIds READ selectedLayerIds NOTIFY selectionChanged)
+    Q_PROPERTY(qulonglong primaryLayerId READ primaryLayerId NOTIFY selectionChanged)
+    Q_PROPERTY(bool multipleSelection READ hasMultipleSelection NOTIFY selectionChanged)
+    Q_PROPERTY(QRectF selectionBounds READ selectionBounds NOTIFY selectionGeometryChanged)
+    Q_PROPERTY(QRectF selectionGeometryBounds READ selectionGeometryBounds NOTIFY selectionGeometryChanged)
+    Q_PROPERTY(QPainterPath selectionPath READ selectionPath NOTIFY selectionGeometryChanged)
+    Q_PROPERTY(bool mergeSelectionEnabled READ canMergeSelection NOTIFY selectionChanged)
+    Q_PROPERTY(QString mergeSelectionError READ mergeSelectionError NOTIFY selectionChanged)
+    Q_PROPERTY(LayerModel *layerModel READ layerModel CONSTANT)
+    Q_PROPERTY(bool autoJoinEnabled READ autoJoinEnabled WRITE setAutoJoinEnabled NOTIFY autoJoinEnabledChanged)
+    Q_PROPERTY(bool strokesAsLayers READ strokesAsLayers WRITE setStrokesAsLayers NOTIFY strokesAsLayersChanged)
+    Q_PROPERTY(bool transformActive READ transformActive NOTIFY transformActiveChanged)
+    Q_PROPERTY(bool placementActive READ placementActive NOTIFY transformActiveChanged)
+    Q_PROPERTY(int layerCount READ layerCount NOTIFY layerCountChanged)
 
     /*!
      * \qmlproperty int AnnotationDocument::redoStackDepth
@@ -63,6 +78,11 @@ class KQUICKIMAGEEDITOR_EXPORT AnnotationDocument : public QObject
      * \qmlproperty rect AnnotationDocument::canvasRect
      */
     Q_PROPERTY(QRectF canvasRect READ canvasRect NOTIFY canvasRectChanged)
+    /*!
+     * \qmlproperty color AnnotationDocument::canvasBackground
+     * The colour painted behind every layer.
+     */
+    Q_PROPERTY(QColor canvasBackground READ canvasBackground WRITE setCanvasBackground NOTIFY canvasBackgroundChanged)
     /*!
      * \qmlproperty size AnnotationDocument::imageSize
      */
@@ -124,6 +144,14 @@ public:
     Q_DECLARE_FLAGS(RepaintTypes, RepaintType)
     Q_FLAG(RepaintType)
 
+    // Why a raster tool refused to paint into its target.
+    enum PaintRejection {
+        LayerHidden,
+        LayerContentLocked,
+        NoRasterLayer,
+    };
+    Q_ENUM(PaintRejection)
+
     explicit AnnotationDocument(QObject *parent = nullptr);
     ~AnnotationDocument();
 
@@ -141,21 +169,26 @@ public:
     /// Image size in raw pixels
     QSizeF imageSize() const;
 
+    // A cheap stand-in for the canvas contents: the bottom layer's pixels, or the background.
+    // Callers only sample its border, so this deliberately avoids compositing the document.
+    QImage canvasBaseSample() const;
     /// Image device pixel ratio
     qreal imageDpr() const;
 
-    QImage baseImage() const;
-    // Get the base image section for the current canvas rect.
-    QImage canvasBaseImage() const;
-    /// Set the base image. Based on the base image, also set image size, image device pixel ratio
-    // and canvas rect. Cannot be undone.
-    void setBaseImage(const QImage &image);
+    // The canvas area filled with the canvas background colour, without any layers.
+    QImage canvasBackgroundImage() const;
+    /// Replace the document contents with the given image: the canvas is resized to fit it and
+    /// the image becomes the only layer. Cannot be undone. A null image or a canvas that cannot
+    /// be allocated is rejected and leaves the document unchanged.
+    bool setBaseImage(const QImage &image);
+    QColor canvasBackground() const;
+    void setCanvasBackground(const QColor &background);
 
     /*!
-     * \qmlmethod void AnnotationDocument::setBaseImage(string path)
-     * Set the base image from the given file path.
+     * \qmlmethod bool AnnotationDocument::setBaseImage(string path)
+     * Set the base image from the given file path. Unreadable files are rejected.
      */
-    Q_INVOKABLE void setBaseImage(const QString &path);
+    Q_INVOKABLE bool setBaseImage(const QString &path);
 
     /*!
      * \qmlmethod void AnnotationDocument::setBaseImage(url localFile)
@@ -164,13 +197,14 @@ public:
      * We only support local files because QImage can only load directly from local files.
      * This overload exists so that we don't have to convert URLs into path strings.
      */
-    Q_INVOKABLE void setBaseImage(const QUrl &localFile);
+    Q_INVOKABLE bool setBaseImage(const QUrl &localFile);
 
     /*!
      * \qmlmethod void AnnotationDocument::cropCanvas(rect cropRect)
      * Hide annotations that do not intersect with the rectangle and crop the image.
      */
     Q_INVOKABLE void cropCanvas(const QRectF &cropRect);
+    Q_INVOKABLE bool resizeCanvas(const QRectF &rect);
 
     /*!
      * Get the whole image transform
@@ -192,13 +226,13 @@ public:
 
     /*!
      * \qmlmethod void AnnotationDocument::clearAnnotations()
-     * Clear all annotations. Cannot be undone.
+     * Remove every layer except the base image. Cannot be undone.
      */
     Q_INVOKABLE void clearAnnotations();
 
     /*!
      * \qmlmethod void AnnotationDocument::clear()
-     * Clear all annotations and the image. Cannot be undone.
+     * Remove every layer and reset the canvas to empty. Cannot be undone.
      */
     Q_INVOKABLE void clear();
 
@@ -206,6 +240,7 @@ public:
     // This is lazily computed based on an internal paint region of areas needing to be repainted.
     QImage annotationsImage() const;
 
+    // The committed document. A cancelable transform or placement preview is not part of it.
     QImage renderToImage() const;
 
     /*!
@@ -214,15 +249,34 @@ public:
      */
     Q_INVOKABLE bool saveImage(const QString &path) const;
 
+    // Insert an image as a new layer and start a placement session on it: Enter (or any
+    // command that needs settled state) places it as one undo step, Esc removes it.
+    LayerId insertImage(const QImage &image, const QRectF &targetRect);
+    Q_INVOKABLE LayerId insertImage(const QImage &image, const QPointF &topLeft);
+    Q_INVOKABLE LayerId embedImage(const QImage &image, const QRectF &targetRect);
+    // D34, the two answers to "Fit canvas to image?" for the image being placed. Both only
+    // change the placement preview: Enter records them with it, Esc takes them back. An id that
+    // is not the placement in progress is ignored and returns false.
+    // Yes: grow the canvas to contain the image at 1:1.
+    Q_INVOKABLE bool fitCanvasToLayer(LayerId layerId);
+    // No: scale the image down uniformly and move it so that it lies inside the canvas.
+    Q_INVOKABLE bool scaleLayerToCanvas(LayerId layerId);
+    // D34: while a transform or placement session is open, grow the canvas shown to contain the
+    // selection. Called when a drag of the selection is released; the committed canvas grows
+    // only when the session is recorded. Returns whether the canvas shown now contains it.
+    Q_INVOKABLE bool growCanvasToSelection();
+
     // True when there is an item at the end of the undo stack and it is invalid.
     bool isCurrentItemValid() const;
 
     /*!
      * \qmlmethod void AnnotationDocument::undo()
+     * During a placement, transform session or ordinary move, undo cancels that and nothing more.
      */
     Q_INVOKABLE void undo();
     /*!
      * void AnnotationDocument::redo()
+     * Does nothing while a placement, transform session, move or gesture is still open.
      */
     Q_INVOKABLE void redo();
 
@@ -230,6 +284,12 @@ public:
     void beginItem(const QPointF &point);
     void continueItem(const QPointF &point, AnnotationDocument::ContinueOptions options = ContinueOption::NoOptions);
     void finishItem();
+    LayerModel *layerModel() const;
+    int layerCount() const;
+    bool autoJoinEnabled() const;
+    void setAutoJoinEnabled(bool enabled);
+    bool strokesAsLayers() const;
+    void setStrokesAsLayers(bool enabled);
 
     // For managing an existing item
     /*!
@@ -242,12 +302,63 @@ public:
     Q_INVOKABLE void deselectItem();
     /*!
      * \qmlmethod void AnnotationDocument::deleteSelectedItem()
+     * Delete every selected, unlocked layer as one undo step. During a placement it removes the
+     * image being placed instead, as Esc would.
      */
     Q_INVOKABLE void deleteSelectedItem();
+    Q_INVOKABLE void toggleItemSelection(const QRectF &rect);
+    Q_INVOKABLE void selectItems(const QRectF &rect);
+    Q_INVOKABLE void toggleLayerSelection(LayerId id);
+    Q_INVOKABLE void applySelectionTransform(const QMatrix4x4 &matrix);
+    Q_INVOKABLE bool commitSelectionTransform();
+    Q_INVOKABLE bool beginSelectionTransform();
+    Q_INVOKABLE void cancelSelectionTransform();
+    bool transformActive() const;
+    bool placementActive() const;
+    QVariantList selectedLayerIds() const;
+    LayerId primaryLayerId() const;
+    bool hasMultipleSelection() const;
+    QRectF selectionBounds() const;
+    QRectF selectionGeometryBounds() const;
+    bool canMergeSelection() const;
+    QString mergeSelectionError() const;
+    Q_INVOKABLE LayerId mergeSelectedItems();
+    QPainterPath selectionPath() const;
+    QList<LayerId> itemsAt(const QRectF &rect) const;
+    LayerId selectedLayerId() const;
+    Q_INVOKABLE void selectLayer(LayerId id);
+    Q_INVOKABLE void bringForward(LayerId id);
+    Q_INVOKABLE void sendBackward(LayerId id);
+    Q_INVOKABLE void bringToFront(LayerId id);
+    Q_INVOKABLE void sendToBack(LayerId id);
+    Q_INVOKABLE bool moveLayer(LayerId id, qsizetype destinationIndex);
+    Q_INVOKABLE LayerId createRasterLayer();
+    Q_INVOKABLE void rasterizeLayer(LayerId id);
 
+    Q_INVOKABLE bool isLayerLocked(LayerId id) const;
+    Q_INVOKABLE bool isContentLocked(LayerId id) const;
+    Q_INVOKABLE bool isPropertyLocked(LayerId id) const;
+    Q_INVOKABLE bool isLayerHidden(LayerId id) const;
+    Q_INVOKABLE void setLayerHidden(LayerId id, bool hidden);
+    Q_INVOKABLE void setLayerLocked(LayerId id, bool locked);
+    Q_INVOKABLE void setContentLocked(LayerId id, bool locked);
+    Q_INVOKABLE void setPropertyLocked(LayerId id, bool locked);
 Q_SIGNALS:
     void selectedItemWrapperChanged();
+    void selectionChanged();
+    void selectionGeometryChanged();
+    void transformActiveChanged();
+    void autoJoinEnabledChanged();
+    void strokesAsLayersChanged();
     void undoStackDepthChanged();
+    void layerLocksChanged();
+    void layerCountChanged();
+    void layerVisibilityChanged(LayerId id);
+    void rasterizeRequired(LayerId id);
+    void paintRejected(LayerId id, AnnotationDocument::PaintRejection reason);
+    void canvasBackgroundChanged();
+    void layersAboutToReset();
+    void layersReset();
     void redoStackDepthChanged();
     void canvasRectChanged();
     void imageSizeChanged();
@@ -261,6 +372,8 @@ private:
     friend class SelectedItemWrapper;
     friend class SelectedItemWrapperPrivate;
     friend class AnnotationViewport;
+    friend class LayerModel;
+    friend class AnnotationModelTest; // Inspects what history keeps for a stroke.
 
     std::unique_ptr<AnnotationDocumentPrivate> d;
 };
@@ -268,14 +381,18 @@ private:
 /*!
  * When the user selects an existing shape with the mouse, this wraps all the parameters of the associated item, so that they can be modified from QML
  */
-class KQUICKIMAGEEDITOR_EXPORT SelectedItemWrapper : public QObject
+class KOLLAGE_EXPORT SelectedItemWrapper : public QObject
 {
     Q_OBJECT
     QML_ELEMENT
     QML_UNCREATABLE("Created by AnnotationDocument")
 
-    Q_PROPERTY(bool hasSelection READ hasSelection CONSTANT)
-    Q_PROPERTY(AnnotationTool::Options options READ options CONSTANT)
+    // These three describe whatever item is currently wrapped, so they change with it. They
+    // are not CONSTANT: the wrapper object itself is never replaced, so a binding against a
+    // constant property would keep reporting the first selection the document ever had.
+    Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectedItemChanged)
+    Q_PROPERTY(bool image READ isImage NOTIFY selectedItemChanged)
+    Q_PROPERTY(AnnotationTool::Options options READ options NOTIFY selectedItemChanged)
     Q_PROPERTY(int strokeWidth READ strokeWidth WRITE setStrokeWidth NOTIFY strokeWidthChanged)
     Q_PROPERTY(QColor strokeColor READ strokeColor WRITE setStrokeColor NOTIFY strokeColorChanged)
     Q_PROPERTY(QColor fillColor READ fillColor WRITE setFillColor NOTIFY fillColorChanged)
@@ -288,6 +405,12 @@ class KQUICKIMAGEEDITOR_EXPORT SelectedItemWrapper : public QObject
     Q_PROPERTY(QPainterPath geometryPath READ geometryPath NOTIFY geometryPathChanged)
     Q_PROPERTY(QPainterPath mousePath READ mousePath NOTIFY mousePathChanged)
     Q_PROPERTY(QMatrix4x4 transform READ transform NOTIFY transformChanged)
+    // Authored text bounds and the authored-to-document transform, so an editor can overlay
+    // rotated or scaled text exactly.
+    Q_PROPERTY(QRectF textLayoutRect READ textLayoutRect NOTIFY geometryPathChanged)
+    Q_PROPERTY(QMatrix4x4 textTransform READ textTransform NOTIFY geometryPathChanged)
+    // D35. Text objects only; the tool's orientation only decides how new text starts.
+    Q_PROPERTY(AnnotationTool::TextOrientation textOrientation READ textOrientation WRITE setTextOrientation NOTIFY textOrientationChanged)
 
 public:
     SelectedItemWrapper(AnnotationDocument *document);
@@ -303,6 +426,7 @@ public:
     Q_INVOKABLE bool commitChanges();
 
     bool hasSelection() const;
+    bool isImage() const;
 
     AnnotationTool::Options options() const;
 
@@ -339,6 +463,18 @@ public:
     // The combination of all transforms applied directly to this item.
     // This is needed to know how much this item has changed.
     QMatrix4x4 transform() const;
+    QRectF textLayoutRect() const;
+    QMatrix4x4 textTransform() const;
+
+    AnnotationTool::TextOrientation textOrientation() const;
+    void setTextOrientation(AnnotationTool::TextOrientation orientation);
+    // The vertical text layout the document draws, for an editor overlay. Coordinates are relative
+    // to textLayoutRect's top-left, positions are UTF-16 offsets. Only meaningful for vertical text.
+    Q_INVOKABLE int textPositionAt(const QPointF &point) const;
+    // The cell box whose top edge is the caret at this position.
+    Q_INVOKABLE QRectF textCursorRectangle(int position) const;
+    // One rectangle per column that [start, end) touches.
+    Q_INVOKABLE QVariantList textSelectionRectangles(int start, int end) const;
 
 Q_SIGNALS:
     void strokeWidthChanged();
@@ -353,6 +489,10 @@ Q_SIGNALS:
     void geometryPathChanged();
     void mousePathChanged();
     void transformChanged();
+    // The wrapped item changed, including to or from no item at all. Declared last so that
+    // adding it leaves the existing signal indices, and therefore the library's ABI, alone.
+    void selectedItemChanged();
+    void textOrientationChanged();
 
 private:
     friend class AnnotationDocument;

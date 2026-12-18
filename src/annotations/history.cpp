@@ -1,330 +1,493 @@
 /* SPDX-FileCopyrightText: 2024 Noah Davis <noahadvs@gmail.com>
+ * SPDX-FileCopyrightText: 2026 Alexandra Shayna Kömmerling
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
 
 #include "history.h"
+
 #include <QDebug>
-#include <ranges>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
-using namespace Qt::StringLiterals;
-
-bool HistoryItem::hasParent() const
+namespace
 {
-    return m_parent && !m_parent->expired();
+// Auto-join is the one transaction that is allowed to run while a layer is pending: it exists
+// precisely to consume that pending stroke, and it removes it as part of applying itself.
+bool finalizesPendingLayer(const HistoryTransaction &transaction, LayerId pendingId)
+{
+    return std::any_of(transaction.deltas.cbegin(), transaction.deltas.cend(), [pendingId](const HistoryDelta &delta) {
+        const auto *autoJoin = std::get_if<AutoJoinLayer>(&delta);
+        return autoJoin && autoJoin->strokeId == pendingId;
+    });
 }
 
-HistoryItem::const_weak_ptr HistoryItem::parent() const
+// The target layer as a patched AutoJoinLayer leaves it. On the first application the change
+// still carries the raster it was made with; on later steps the raster is rebuilt from the live
+// layer's pixels and the patch.
+std::optional<LayerRecord> patchedLayer(const AutoJoinLayer &change, const LayerRecord &current, bool forward)
 {
-    return m_parent.value_or(const_weak_ptr{});
-}
-
-bool HistoryItem::hasChild() const
-{
-    return !m_child.expired();
-}
-
-HistoryItem::const_weak_ptr HistoryItem::child() const
-{
-    return m_child;
-}
-
-const Traits::OptTuple &HistoryItem::traits() const
-{
-    return m_traits;
-}
-
-Traits::OptTuple &HistoryItem::traits()
-{
-    return m_traits;
-}
-
-bool HistoryItem::isValid() const
-{
-    return Traits::isValid(m_traits) && (!m_parent || !m_parent->expired());
-}
-
-bool HistoryItem::visibleTraits() const
-{
-    return Traits::isVisible(m_traits);
-}
-
-QRectF HistoryItem::renderRect() const
-{
-    auto visualRect = Traits::visualRect(m_traits);
-    if (visualRect.isEmpty() && hasParent()) {
-        auto parent = m_parent->lock();
-        return parent ? parent->renderRect() : visualRect;
-    } else {
-        return visualRect;
+    const auto &patch = *change.patch;
+    const auto &image = std::get<Traits::Image::Opt>(current.traits());
+    if (!image || image->pixels.size() != (forward ? patch.beforeSize : patch.afterSize)) {
+        return std::nullopt;
     }
-}
-
-void HistoryItem::setItemRelations(shared_ptr parent, shared_ptr child)
-{
-    if (child) {
-        child->m_parent = parent;
-    }
-    if (parent) {
-        parent->m_child = child;
-    }
-}
-void HistoryItem::setItemRelations(const_shared_ptr parent, const_shared_ptr child)
-{
-    if (child) {
-        child->m_parent = parent;
-    }
-    if (parent) {
-        parent->m_child = child;
-    }
-}
-void HistoryItem::setItemRelations(shared_ptr parent, const_shared_ptr child)
-{
-    if (child) {
-        child->m_parent = parent;
-    }
-    if (parent) {
-        parent->m_child = child;
-    }
-}
-void HistoryItem::setItemRelations(const_shared_ptr parent, shared_ptr child)
-{
-    if (child) {
-        child->m_parent = parent;
-    }
-    if (parent) {
-        parent->m_child = child;
-    }
-}
-
-QDebug operator<<(QDebug debug, const HistoryItem &item)
-{
-    QDebugStateSaver stateSaver(debug);
-    debug.nospace();
-    debug << "HistoryItem(";
-    debug << (const void *)&item;
-    auto parent = item.m_parent.value_or(HistoryItem::const_weak_ptr{}).lock().get();
-    debug << ",\n    parent=" << (const void *)parent;
-    auto child = item.m_child.lock().get();
-    debug << ",\n    child=" << (const void *)child;
-    debug << ",\n    isValid=" << item.isValid();
-    debug << ",\n    visibleTraits=" << item.visibleTraits();
-    debug << ",\n    renderRect=" << item.renderRect();
-    debug << ')';
-    return debug;
-}
-
-QDebug operator<<(QDebug debug, const HistoryItem *item)
-{
-    QDebugStateSaver stateSaver(debug);
-    debug.nospace();
-    if (item) {
-        debug << *item;
-    } else {
-        debug << "HistoryItem(0x0)";
-    }
-    return debug;
-}
-
-//---
-
-template<typename It>
-    requires(std::same_as<It, History::List::iterator> || std::same_as<It, History::List::reverse_iterator>)
-History::List::size_type eraseInvalidItems(History::List &list, It first, It last)
-{
-    if (first == last) {
-        return 0;
-    }
-    History::List::size_type removedCount = 0;
-    for (auto it = first; it != last; ++it) {
-        auto &item = *it;
-        if (!item || !item->isValid()) {
-            // std::next(it).base() makes it safe to erase with reverse iterators.
-            if constexpr (std::same_as<It, History::List::reverse_iterator>) {
-                list.erase(std::next(it).base());
-            } else {
-                list.erase(it);
-            }
-            ++removedCount;
+    if (forward) {
+        if (const auto &made = std::get<Traits::Image::Opt>(change.after.traits()); made && !made->pixels.isNull()) {
+            return change.after;
         }
     }
-    return removedCount;
+    const auto &source = image->pixels;
+    QImage pixels;
+    if (forward) {
+        pixels = QImage(patch.afterSize, source.format());
+        if (pixels.isNull()) {
+            return std::nullopt;
+        }
+        pixels.fill(Qt::transparent);
+        copyRasterPixels(pixels, patch.offset, source, source.rect());
+        copyRasterPixels(pixels, patch.rect.topLeft(), patch.afterPixels, patch.afterPixels.rect());
+    } else {
+        pixels = source.copy(QRect(patch.offset, patch.beforeSize));
+        if (pixels.isNull()) {
+            return std::nullopt;
+        }
+        copyRasterPixels(pixels, patch.rect.topLeft() - patch.offset, patch.beforePixels, patch.beforePixels.rect());
+    }
+    pixels.setDevicePixelRatio(source.devicePixelRatio());
+    LayerRecord result = forward ? change.after : change.before;
+    std::get<Traits::Image::Opt>(result.traits())->pixels = pixels;
+    return result;
+}
 }
 
-//---
-
-History::History(const List &undoList, const List &redoList)
-    : m_undoList(undoList)
-    , m_redoList(redoList)
+void copyRasterPixels(QImage &dst, QPoint to, const QImage &src, const QRect &requested)
 {
+    const QRect from = requested.intersected(src.rect());
+    const QRect target(to + (from.topLeft() - requested.topLeft()), from.size());
+    const QRect clipped = target.intersected(dst.rect());
+    if (clipped.isEmpty()) {
+        return;
+    }
+    const QPoint source = from.topLeft() + (clipped.topLeft() - target.topLeft());
+    const qsizetype bytes = qsizetype(clipped.width()) * 4;
+    for (int row = 0; row < clipped.height(); ++row) {
+        std::memcpy(dst.scanLine(clipped.top() + row) + qsizetype(clipped.left()) * 4, src.constScanLine(source.y() + row) + qsizetype(source.x()) * 4, bytes);
+    }
 }
 
-bool History::operator==(const History &other) const
+qsizetype History::undoDepth() const
 {
-    return m_undoList == other.m_undoList && m_redoList == other.m_redoList;
+    return m_cursor;
 }
 
-static inline HistoryItem::const_shared_ptr castToImmutable(const HistoryItem::shared_ptr &item)
+qsizetype History::redoDepth() const
 {
-    return std::static_pointer_cast<const HistoryItem, HistoryItem>(item);
-}
-
-History::ImmutableView History::undoList() const
-{
-    return std::ranges::transform_view{RefView{m_undoList}, &castToImmutable};
-}
-
-History::ImmutableView History::redoList() const
-{
-    return std::ranges::transform_view{RefView{m_redoList}, &castToImmutable};
-}
-
-History::List::size_type History::currentIndex() const
-{
-    return m_undoList.size() - 1;
+    return m_transactions.size() - m_cursor;
 }
 
 HistoryItem::shared_ptr History::currentItem() const
 {
-    if (!m_undoList.empty()) {
-        return m_undoList.back();
-    }
-    return {};
+    return m_pendingItem ? m_pendingItem : (m_cursor > 0 ? m_transactions[m_cursor - 1].item : nullptr);
 }
 
-History::Lists History::filteredLists(const std::function<bool(History::List::const_reference)> &function) const
+HistoryItem::shared_ptr History::nextItem() const
 {
-    History::Lists lists;
-    for (auto it = m_undoList.cbegin(); it != m_undoList.cend(); ++it) {
-        if (function(*it)) {
-            lists.undoList.push_back(*it);
+    return m_cursor < m_transactions.size() ? m_transactions[m_cursor].item : nullptr;
+}
+HistoryItem::shared_ptr History::lastCropItem() const
+{
+    for (qsizetype index = m_cursor; index > 0; --index) {
+        const auto &item = m_transactions[index - 1].item;
+        if (item && std::get<Traits::Meta::Crop::Opt>(item->traits()).has_value()) {
+            return item;
         }
     }
-    for (auto it = m_redoList.cbegin(); it != m_redoList.cend(); ++it) {
-        if (function(*it)) {
-            lists.redoList.push_back(*it);
+    return nullptr;
+}
+
+HistoryItem::shared_ptr History::lastTransformItem(qsizetype end) const
+{
+    for (qsizetype index = end < 0 ? m_cursor : std::min(end, m_transactions.size()); index > 0; --index) {
+        const auto &item = m_transactions[index - 1].item;
+        if (item && std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value()) {
+            return item;
         }
     }
-    return lists;
+    return nullptr;
+}
+
+CanvasState History::canvasAfterStep(bool backward) const
+{
+    CanvasState canvas = m_canvas;
+    const auto *transaction = backward ? undoTransaction() : redoTransaction();
+    if (!transaction) {
+        return canvas;
+    }
+    const auto &deltas = transaction->deltas;
+    for (qsizetype step = 0; step < deltas.size(); ++step) {
+        const auto &delta = deltas[backward ? deltas.size() - 1 - step : step];
+        if (const auto *resize = std::get_if<ResizeCanvas>(&delta)) {
+            canvas = backward ? resize->before : resize->after;
+        }
+    }
+    return canvas;
+}
+
+const LayerStore &History::layerStore() const
+{
+    return m_layers;
+}
+
+LayerStore &History::layerStore()
+{
+    return m_layers;
+}
+
+const CanvasState &History::canvasState() const
+{
+    return m_canvas;
+}
+
+void History::setCanvasState(const CanvasState &state)
+{
+    m_canvas = state;
+}
+
+const SelectionState &History::selectionState() const
+{
+    return m_selection;
+}
+
+void History::setSelectionState(const SelectionState &state)
+{
+    m_selection = state;
+}
+
+LayerId History::allocateLayerId()
+{
+    return m_nextId++;
+}
+
+HistoryItem::shared_ptr History::beginLayer(const HistoryItem::shared_ptr &item)
+{
+    if (!item || m_pendingItem) {
+        return nullptr;
+    }
+    item->id = m_nextId++;
+    if (!m_layers.insert(m_layers.size(), item)) {
+        return nullptr;
+    }
+    m_pendingItem = item;
+    return item;
+}
+
+History::ListsChangedResult History::finishPendingLayer(const std::optional<CanvasState> &canvas, const std::optional<SelectionState> &selectionAfter)
+{
+    if (!m_pendingItem || !m_pendingItem->isValid()) {
+        return {};
+    }
+    const bool redoChanged = m_cursor < m_transactions.size();
+    dropRedo();
+    HistoryTransaction transaction;
+    transaction.item = m_pendingItem;
+    transaction.selectionBefore = m_selection;
+    transaction.deltas.append(InsertLayer{*m_pendingItem, m_layers.indexOf(m_pendingItem->id)});
+    if (canvas && *canvas != m_canvas) {
+        transaction.deltas.append(ResizeCanvas{m_canvas, *canvas});
+        m_canvas = *canvas;
+    }
+    if (selectionAfter) {
+        transaction.selectionAfter = selectionAfter;
+        m_selection = *selectionAfter;
+    }
+    m_transactions.append(std::move(transaction));
+    ++m_cursor;
+    m_pendingItem.reset();
+    return {true, redoChanged};
+}
+
+const HistoryTransaction *History::undoTransaction() const
+{
+    return m_cursor > 0 ? &m_transactions[m_cursor - 1] : nullptr;
+}
+
+const HistoryTransaction *History::redoTransaction() const
+{
+    return m_cursor < m_transactions.size() ? &m_transactions[m_cursor] : nullptr;
+}
+
+HistoryItem::shared_ptr History::pendingItem() const
+{
+    return m_pendingItem;
 }
 
 History::ListsChangedResult History::push(const HistoryItem::shared_ptr &item)
 {
-    if (!item) {
-        return {false, false};
-    }
-    if (!m_undoList.empty() && (!m_undoList.back() || !m_undoList.back()->isValid())) {
-        m_undoList.pop_back();
-    }
-    m_undoList.push_back(item);
-    return {true, clearRedoList()};
+    return push(item, std::nullopt);
 }
 
-History::ItemReplacedResult History::pop()
+History::ListsChangedResult History::push(const HistoryItem::shared_ptr &item, const std::optional<CanvasState> &canvas)
 {
-    if (m_undoList.empty()) {
-        return {nullptr, false};
+    if (!item) {
+        return {};
     }
-    auto item = std::move(m_undoList.back());
-    m_undoList.erase(m_undoList.cend() - 1);
-    return {item, eraseInvalidRedoItems()};
+
+    HistoryTransaction transaction;
+    if (item->id == 0) {
+        const bool isMeta = std::get<Traits::Meta::Crop::Opt>(item->traits()).has_value() || std::get<Traits::Meta::Transform::Opt>(item->traits()).has_value();
+        if (!isMeta) {
+            item->id = m_nextId++;
+            transaction.deltas.append(InsertLayer{*item, m_layers.size()});
+        }
+    } else if (const auto current = m_layers.find(item->id)) {
+        const auto index = m_layers.indexOf(item->id);
+        transaction.deltas.append(UpdateLayer{*current, *item, index});
+    } else {
+        transaction.deltas.append(InsertLayer{*item, m_layers.size()});
+    }
+    if (canvas && *canvas != m_canvas) {
+        transaction.deltas.append(ResizeCanvas{m_canvas, *canvas});
+    }
+    transaction.item = item;
+    return commit(std::move(transaction));
+}
+
+History::ListsChangedResult History::removeLayer(LayerId id)
+{
+    const auto current = m_layers.find(id);
+    if (!current) {
+        return {};
+    }
+    HistoryTransaction transaction;
+    transaction.item = current;
+    transaction.deltas.append(RemoveLayer{*current, m_layers.indexOf(id)});
+    return commit(std::move(transaction));
+}
+
+History::ListsChangedResult History::reorderLayer(LayerId id, qsizetype index)
+{
+    const auto before = m_layers.indexOf(id);
+    if (before < 0 || m_layers.size() < 2) {
+        return {};
+    }
+    index = qBound<qsizetype>(0, index, m_layers.size() - 1);
+    if (before == index) {
+        return {};
+    }
+    HistoryTransaction transaction;
+    transaction.item = m_layers.find(id);
+    transaction.deltas.append(ReorderLayer{id, before, index});
+    return commit(std::move(transaction));
+}
+
+History::ListsChangedResult History::commit(HistoryTransaction transaction)
+{
+    if (transaction.deltas.empty() && !transaction.item) {
+        return {};
+    }
+    // A pending layer is a gesture that has not been recorded yet, and both undo() and redo()
+    // refuse to run while one exists. Recording anything on top of it would therefore produce
+    // a transaction the user can never undo past, so every generic transaction is refused
+    // until the caller settles the gesture: only auto-join, which consumes that exact pending
+    // stroke, is allowed through.
+    if (m_pendingItem && !finalizesPendingLayer(transaction, m_pendingItem->id)) {
+        return {};
+    }
+    const bool redoChanged = m_cursor < m_transactions.size();
+    if (!applyAll(transaction.deltas, true)) {
+        return {};
+    }
+    if (transaction.selectionAfter) {
+        m_selection = *transaction.selectionAfter;
+    }
+    dropRedo();
+    // A patched raster change carried its finished raster only for this first application; the
+    // live layer holds it now, and later steps rebuild it from the patch.
+    for (auto &delta : transaction.deltas) {
+        if (auto *join = std::get_if<AutoJoinLayer>(&delta); join && join->patch) {
+            if (auto &image = std::get<Traits::Image::Opt>(join->after.traits())) {
+                image->pixels = QImage();
+            }
+        }
+    }
+    if (transaction.item && transaction.item->id != 0) {
+        if (const auto current = m_layers.find(transaction.item->id)) {
+            transaction.item = current;
+        }
+    }
+    m_transactions.append(std::move(transaction));
+    ++m_cursor;
+    return {true, redoChanged};
+}
+
+HistoryItem::shared_ptr History::discardPending()
+{
+    // Only a gesture that was never recorded can be discarded. Committed transactions are
+    // left to undo, so nothing the user can redo is ever silently dropped.
+    if (!m_pendingItem) {
+        return {};
+    }
+    auto item = m_layers.remove(m_pendingItem->id);
+    m_pendingItem.reset();
+    return item;
 }
 
 bool History::undo()
 {
-    if (m_undoList.empty()) {
+    if (m_pendingItem) {
         return false;
     }
-    m_redoList.push_back(std::move(m_undoList.back()));
-    m_undoList.erase(m_undoList.cend() - 1);
+    if (m_cursor == 0) {
+        return false;
+    }
+    auto &transaction = m_transactions[m_cursor - 1];
+    if (!applyAll(transaction.deltas, false)) {
+        return false;
+    }
+    if (transaction.selectionBefore) {
+        m_selection = *transaction.selectionBefore;
+    }
+    --m_cursor;
     return true;
 }
 
 bool History::redo()
 {
-    if (m_redoList.empty()) {
+    if (m_pendingItem) {
         return false;
     }
-    m_undoList.push_back(std::move(m_redoList.back()));
-    m_redoList.erase(m_redoList.cend() - 1);
+    if (m_cursor >= m_transactions.size()) {
+        return false;
+    }
+    auto &transaction = m_transactions[m_cursor];
+    if (!applyAll(transaction.deltas, true)) {
+        return false;
+    }
+    if (transaction.selectionAfter) {
+        m_selection = *transaction.selectionAfter;
+    }
+    ++m_cursor;
     return true;
-}
-
-bool History::clearRedoList()
-{
-    if (m_redoList.empty()) {
-        return false;
-    }
-    const auto oldSize = m_redoList.size();
-    while (!m_redoList.empty()) {
-        m_redoList.erase(m_redoList.cend() - 1);
-    }
-    return oldSize != m_redoList.size();
-}
-
-bool History::clearUndoList()
-{
-    if (m_undoList.empty()) {
-        return false;
-    }
-    const auto oldSize = m_undoList.size();
-    while (!m_undoList.empty()) {
-        m_undoList.erase(m_undoList.cend() - 1);
-    }
-    return oldSize != m_undoList.size();
 }
 
 History::ListsChangedResult History::clearLists()
 {
-    return {clearUndoList(), clearRedoList()};
+    const bool undoChanged = m_cursor != 0;
+    const bool redoChanged = m_cursor != m_transactions.size();
+    m_layers.clear();
+    m_pendingItem.reset();
+    m_transactions.clear();
+    m_cursor = 0;
+    m_cleanCursor = 0;
+    m_selection = {};
+    return {undoChanged, redoChanged};
 }
 
-bool History::itemVisible(const HistoryItem::const_shared_ptr &item) const
+bool History::setModified(bool modified)
 {
-    if (!item || !item->visibleTraits()) {
-        return false;
+    const auto before = m_cleanCursor;
+    if (modified) {
+        m_cleanCursor.reset();
+    } else {
+        m_cleanCursor = m_cursor;
     }
-    auto child = item->m_child.lock();
-    // Searching in reverse order should be a bit faster.
-    // If the returned iterator is equal to crend, then the child wasn't found.
-    return !child || std::find(m_undoList.crbegin(), m_undoList.crend(), child) == m_undoList.crend();
-}
-
-History::IdType History::unmodifiedId() const
-{
-    return m_unmodifiedId;
-}
-
-bool History::setUnmodifiedId(const HistoryItem::const_shared_ptr &item)
-{
-    const auto id = History::itemId(item);
-    if (m_unmodifiedId == id) {
-        return false;
-    }
-    m_unmodifiedId = id;
-    return true;
+    return before != m_cleanCursor;
 }
 
 bool History::isModified() const
 {
-    return m_unmodifiedId != History::itemId(m_undoList.empty() ? nullptr : m_undoList.back());
+    return !m_cleanCursor || *m_cleanCursor != m_cursor;
 }
 
-bool History::eraseInvalidRedoItems()
+bool History::applyAll(QList<HistoryDelta> &deltas, bool forward)
 {
-    // Erase in chronological order so that later item Parent traits become invalidated.
-    return eraseInvalidItems(m_redoList, m_redoList.rbegin(), m_redoList.rend());
+    // A transaction is one user action, so it either lands whole or not at all: a delta that
+    // fails part way through rolls its predecessors back rather than leaving the store holding
+    // half of it while the cursor claims the whole thing was applied.
+    const auto count = deltas.size();
+    const auto at = [&deltas, count, forward](qsizetype step) -> HistoryDelta & {
+        return deltas[forward ? step : count - 1 - step];
+    };
+    for (qsizetype step = 0; step < count; ++step) {
+        if (apply(at(step), forward)) {
+            continue;
+        }
+        for (qsizetype undone = step; undone > 0; --undone) {
+            apply(at(undone - 1), !forward);
+        }
+        return false;
+    }
+    return true;
 }
 
-QDebug operator<<(QDebug debug, const History &history)
+bool History::apply(HistoryDelta &delta, bool forward)
 {
-    QDebugStateSaver stateSaver(debug);
-    debug.nospace();
-    debug << "History(";
-    debug << (const void *)&history;
-    debug << ",\n  undoList.size()=" << history.m_undoList.size();
-    debug << ",\n  redoList.size()=" << history.m_redoList.size();
-    debug << ')';
-    return debug;
+    return std::visit(
+        [this, forward](auto &change) -> bool {
+            using T = std::decay_t<decltype(change)>;
+            if constexpr (std::is_same_v<T, InsertLayer>) {
+                if (forward) {
+                    return m_layers.insert(change.index, std::make_shared<LayerRecord>(change.after));
+                }
+                return bool(m_layers.remove(change.after.id));
+            } else if constexpr (std::is_same_v<T, RemoveLayer>) {
+                if (forward) {
+                    return bool(m_layers.remove(change.before.id));
+                }
+                return m_layers.insert(change.index, std::make_shared<LayerRecord>(change.before));
+            } else if constexpr (std::is_same_v<T, UpdateLayer>) {
+                return m_layers.update(forward ? change.after : change.before);
+            } else if constexpr (std::is_same_v<T, ReorderLayer>) {
+                return m_layers.reorder(change.id, forward ? change.afterIndex : change.beforeIndex);
+            } else if constexpr (std::is_same_v<T, AutoJoinLayer>) {
+                const auto current = m_layers.find(change.before.id);
+                if (!current) {
+                    return false;
+                }
+                const LayerRecord previous = *current; // Shares its pixels; restores a failed step.
+                std::optional<LayerRecord> target = forward ? change.after : change.before;
+                if (change.patch) {
+                    target = patchedLayer(change, previous, forward);
+                    if (!target) {
+                        return false;
+                    }
+                }
+                if (!m_layers.update(*target)) {
+                    return false;
+                }
+                if (!forward) {
+                    return true;
+                }
+                if (change.strokeId && m_layers.find(change.strokeId) && !m_layers.remove(change.strokeId)) {
+                    m_layers.update(previous);
+                    return false;
+                }
+                if (change.strokeId && m_pendingItem && m_pendingItem->id == change.strokeId) {
+                    m_pendingItem.reset();
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, ResizeCanvas>) {
+                m_canvas = forward ? change.after : change.before;
+                return true;
+            } else if constexpr (std::is_same_v<T, SetLayerState>) {
+                return m_layers.setState(change.id, forward ? change.after : change.before);
+            } else {
+                static_assert(!sizeof(T), "Unhandled history delta");
+            }
+        },
+        delta);
+}
+
+void History::dropRedo()
+{
+    if (m_cursor == m_transactions.size()) {
+        return;
+    }
+    if (m_cleanCursor && *m_cleanCursor > m_cursor) {
+        m_cleanCursor.reset();
+    }
+    m_transactions.erase(m_transactions.begin() + m_cursor, m_transactions.end());
 }
 
 #include "moc_history.cpp"

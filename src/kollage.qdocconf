@@ -1,0 +1,24 @@
+include($KDE_DOCS/global/qt-module-defaults.qdocconf)
+
+project = Kollage
+description = QML components providing basic image editing capabilities
+
+documentationinheaders = true
+
+headerdirs += .
+sourcedirs += .
+imagedirs = . ../docs/pics
+
+outputformats = HTML
+
+depends += kde kirigami qtcore qtquick qtquickcontrols qtgui
+
+qhp.projects = Kollage
+
+qhp.Kollage.file          = kollage.qhp
+qhp.Kollage.namespace     = org.kollage.$QT_VERSION_TAG
+qhp.Kollage.virtualFolder = kollage
+qhp.Kollage.indexTitle    = Kollage
+qhp.Kollage.indexRoot     =
+
+tagfile = kollage.tags

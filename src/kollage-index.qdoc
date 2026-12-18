@@ -1,6 +1,6 @@
 /*!
-    \page kquickimageeditor-index.html
-    \title KQuickImageEditor
+    \page kollage-index.html
+    \title Kollage
 
     QML components providing basic image editing
     capabilities.
@@ -11,22 +11,22 @@
 
     \section2 Building with CMake
 
-    To import only the KQuickImageEditor QML modules:
+    To import only the Kollage QML modules:
 
     \code
-    ecm_find_qml_module(org.kde.kquickimageeditor REQUIRED)
+    ecm_find_qml_module(org.kollage REQUIRED)
     \endcode
 
-    To import KQuickImageEditor into your project using CMake:
+    To import Kollage into your project using CMake:
 
     \code
-    find_package(KQuickImageEditor REQUIRED)
+    find_package(Kollage REQUIRED)
     \endcode
 
     \section1 API Reference
 
     \list
-        \li \l{KQuickImageEditor QML Types}
+        \li \l{Kollage QML Types}
     \endlist
 
     \section1 Licenses

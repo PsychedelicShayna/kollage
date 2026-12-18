@@ -17,11 +17,14 @@ ImageDocument::ImageDocument(QObject *parent)
     : QObject(parent)
 {
     connect(this, &ImageDocument::pathChanged, this, [this](const QUrl &url) {
+        // Edits belong to the image they were made on: undoing one of them on a newly loaded
+        // image would put the old image's pixels under the new path.
+        qDeleteAll(m_undos);
+        m_undos.clear();
         QImageReader reader(url.isLocalFile() ? url.toLocalFile() : url.toString());
         reader.setAutoTransform(true);
         m_image = reader.read();
-        m_edited = false;
-        Q_EMIT editedChanged();
+        setEdited(false);
         Q_EMIT imageChanged();
     });
 }
@@ -55,7 +58,10 @@ bool ImageDocument::edited() const
 
 void ImageDocument::undo()
 {
-    Q_ASSERT(!m_undos.empty());
+    // Loading another image drops the edits made on the previous one, so this can be empty.
+    if (m_undos.empty()) {
+        return;
+    }
     const auto command = m_undos.pop();
     m_image = command->undo(m_image);
     delete command;

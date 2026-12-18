@@ -7,7 +7,7 @@ cmake_minimum_required(VERSION 3.16)
 set(REQUIRED_KF_VERSION 6.13.0)
 set(REQUIRED_QT_VERSION 6.8.0)
 
-project(KQuickImageEditor LANGUAGES CXX VERSION 0.6.2)
+project(Kollage LANGUAGES CXX VERSION 0.6.2)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 23)
@@ -38,19 +38,18 @@ find_package(Qt6 ${REQUIRED_QT_VERSION} COMPONENTS Core Qml Quick Concurrent REQ
 find_package(KF6 ${REQUIRED_KF_VERSION} REQUIRED Config)
 find_package(HWY 1.3.0 REQUIRED)
 
-set(CMAKECONFIG_INSTALL_DIR "${KDE_INSTALL_CMAKEPACKAGEDIR}/KQuickImageEditor")
-set(KQuickImageEditor_INSTALL_INCLUDEDIR ${KDE_INSTALL_INCLUDEDIR}/KQuickImageEditor)
-set(kquickimageeditor_INSTALL_INCLUDEDIR ${KDE_INSTALL_INCLUDEDIR}/kquickimageeditor)
+set(CMAKECONFIG_INSTALL_DIR "${KDE_INSTALL_CMAKEPACKAGEDIR}/Kollage")
+set(Kollage_INSTALL_INCLUDEDIR ${KDE_INSTALL_INCLUDEDIR}/Kollage)
 
 ecm_setup_version(${PROJECT_VERSION}
-    VARIABLE_PREFIX KQUICKIMAGEEDITOR
-    VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/kquickimageeditor_version.h"
-    PACKAGE_VERSION_FILE "${CMAKE_CURRENT_BINARY_DIR}/KQuickImageEditorConfigVersion.cmake"
+    VARIABLE_PREFIX KOLLAGE
+    VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/kollage_version.h"
+    PACKAGE_VERSION_FILE "${CMAKE_CURRENT_BINARY_DIR}/KollageConfigVersion.cmake"
     SOVERSION 1
 )
 configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/KQuickImageEditorConfig.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/KQuickImageEditorConfig.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/KollageConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/KollageConfig.cmake"
     INSTALL_DESTINATION  ${CMAKECONFIG_INSTALL_DIR}
     PATH_VARS CMAKE_INSTALL_PREFIX
 )
@@ -60,11 +59,11 @@ if (BUILD_TESTING)
   add_subdirectory(autotests)
 endif()
 
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kquickimageeditor_version.h DESTINATION ${KQuickImageEditor_INSTALL_INCLUDEDIR} COMPONENT Devel)
-install(EXPORT KQuickImageEditorTargets DESTINATION "${CMAKECONFIG_INSTALL_DIR}" FILE KQuickImageEditorTargets.cmake)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kollage_version.h DESTINATION ${Kollage_INSTALL_INCLUDEDIR} COMPONENT Devel)
+install(EXPORT KollageTargets DESTINATION "${CMAKECONFIG_INSTALL_DIR}" FILE KollageTargets.cmake)
 install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/KQuickImageEditorConfigVersion.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/KQuickImageEditorConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/KollageConfigVersion.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/KollageConfig.cmake"
     DESTINATION "${CMAKECONFIG_INSTALL_DIR}"
     COMPONENT Devel
 )

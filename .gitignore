@@ -13,3 +13,10 @@ build*/
 .idea
 /cmake-build*
 CMakeLists.txt.user
+
+# makepkg scratch: BUILDDIR now relocates these, but keep them out regardless
+src/build/
+src/pkg/
+pkg/
+dist/
+/result

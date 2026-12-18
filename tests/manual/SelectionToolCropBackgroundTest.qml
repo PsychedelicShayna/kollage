@@ -3,7 +3,7 @@
  */
 
 import QtQuick 2.15
-import org.kde.kquickimageeditor 1.0 as KQuickImageEditor
+import org.kollage 1.0 as Kollage
 
 Item {
     id: root
@@ -16,11 +16,11 @@ Item {
         z: -1
         gradient: Gradient.MeanFruit
     }
-    KQuickImageEditor.SelectionTool {
+    Kollage.SelectionTool {
         id: selectionTool
         anchors.fill: background
-        aspectRatio: KQuickImageEditor.SelectionTool.Square
-        KQuickImageEditor.CropBackground {
+        aspectRatio: Kollage.SelectionTool.Square
+        Kollage.CropBackground {
             anchors.fill: parent
             z: -1
             insideX: selectionTool.selectionX

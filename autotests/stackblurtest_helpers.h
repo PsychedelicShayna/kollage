@@ -4,6 +4,7 @@
 #pragma once
 
 #include <QImage>
+#include <cstring>
 #include <random>
 
 // Using 32-bits is supposed to be faster than using fewer bits on modern CPUs
@@ -83,7 +84,8 @@ enum Result {
 };
 Q_ENUM_NS(Result)
 
-template<typename PixelType>
+// Compares the bytes that make up the pixels of every scanline, whatever the format's pixel
+// size, and never the padding at the end of a line.
 inline Result compare(const QImage &original, const QImage &modified)
 {
     if (original.isNull() && modified.isNull()) {
@@ -101,15 +103,12 @@ inline Result compare(const QImage &original, const QImage &modified)
     if (original.height() != modified.height()) {
         return HeightDifferent;
     }
-    // A QImage is a 1D array with 32-bit minimum alignment. If we're comparing
-    // pixels in row-major order for two images with the same size, we can treat
-    // them the same as two 1D arrays.
-    const size_t totalPixels = original.width() * original.height();
-    const auto originalData = reinterpret_cast<const PixelType *>(original.constBits());
-    const auto modifiedData = reinterpret_cast<const PixelType *>(modified.constBits());
-    // brute force pixel comparison
-    for (size_t i = 0; i < totalPixels; ++i) {
-        if (*(originalData + i) != *(modifiedData + i)) {
+    if (original.format() != modified.format()) {
+        return PixelDifferent;
+    }
+    const auto lineBytes = (size_t(original.width()) * original.depth() + 7) / 8;
+    for (int y = 0; y < original.height(); ++y) {
+        if (std::memcmp(original.constScanLine(y), modified.constScanLine(y), lineBytes) != 0) {
             return PixelDifferent;
         }
     }

@@ -6,7 +6,7 @@
 import QtQuick
 import QtQuick.Shapes
 import org.kde.kirigami as Kirigami
-import org.kde.kquickimageeditor
+import org.kollage
 
 import 'private' as P
 

@@ -5,23 +5,23 @@
 
 #pragma once
 
+#include "kollage_export.h"
 #include <QColor>
 #include <QFont>
 #include <QObject>
 #include <qqmlregistration.h>
-#include "kquickimageeditor_export.h"
 
 class AnnotationToolPrivate;
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype AnnotationTool
  * \brief The data structure that controls the creation of the next item.
  *
  * From QML its parameter will be set by the app toolbars, and then drawing on the
  * screen with the mouse will lead to the creation of a new item based on those parameters.
  */
-class KQUICKIMAGEEDITOR_EXPORT AnnotationTool : public QObject
+class KOLLAGE_EXPORT AnnotationTool : public QObject
 {
     Q_OBJECT
     QML_ELEMENT
@@ -43,6 +43,11 @@ class KQUICKIMAGEEDITOR_EXPORT AnnotationTool : public QObject
      * \qmlproperty bool AnnotationTool::isCreationTool
      */
     Q_PROPERTY(bool isCreationTool READ isCreationTool NOTIFY typeChanged)
+    /*!
+     * \qmlproperty bool AnnotationTool::isRasterTool
+     * Whether the tool paints pixels into a raster layer instead of creating an object.
+     */
+    Q_PROPERTY(bool isRasterTool READ isRasterTool NOTIFY typeChanged)
     /*!
      * \qmlproperty Options AnnotationTool::options
      */
@@ -81,6 +86,11 @@ class KQUICKIMAGEEDITOR_EXPORT AnnotationTool : public QObject
     Q_PROPERTY(bool shadow READ hasShadow WRITE setShadow RESET resetShadow NOTIFY shadowChanged)
     Q_PROPERTY(QRectF geometry READ geometry WRITE setGeometry RESET resetGeometry NOTIFY geometryChanged)
     Q_PROPERTY(qreal aspectRatio READ aspectRatio WRITE setAspectRatio RESET resetAspectRatio NOTIFY aspectRatioChanged)
+    /*!
+     * \qmlproperty TextOrientation AnnotationTool::textOrientation
+     * The orientation new text objects are created with. Changing it never touches existing text.
+     */
+    Q_PROPERTY(TextOrientation textOrientation READ textOrientation WRITE setTextOrientation RESET resetTextOrientation NOTIFY textOrientationChanged)
 
 public:
     /*!
@@ -99,6 +109,9 @@ public:
      * \value PixelateTool
      * \value TextTool
      * \value NumberTool
+     * \value ImageTool
+     * \value DiamondTool
+     * \value EraserTool
      * \value NTools
      */
     enum Tool {
@@ -117,9 +130,25 @@ public:
         PixelateTool,
         TextTool,
         NumberTool,
+        ImageTool,
+        // Appended so that persisted tool numbers keep their meaning.
+        DiamondTool,
+        EraserTool,
         NTools,
     };
     Q_ENUM(Tool)
+
+    /*!
+     * \qmlproperty enumeration AnnotationTool::TextOrientation
+     * \value HorizontalText Lines run left to right, one below the other.
+     * \value VerticalText Upright glyphs stacked top to bottom, one column per line, columns
+     *        advancing left to right.
+     */
+    enum TextOrientation {
+        HorizontalText,
+        VerticalText,
+    };
+    Q_ENUM(TextOrientation)
 
     /*!
      * \qmlproperty enumeration AnnotationTool::Option
@@ -168,6 +197,9 @@ public:
     // Whether the current tool type is for creating annotation objects.
     bool isCreationTool() const;
 
+    // Whether the current tool paints into a raster layer (D26) rather than creating an object.
+    bool isRasterTool() const;
+
     Options options() const;
 
     int strokeWidth() const;
@@ -210,6 +242,10 @@ public:
     void setAspectRatio(qreal ratio);
     void resetAspectRatio();
 
+    TextOrientation textOrientation() const;
+    void setTextOrientation(TextOrientation orientation);
+    void resetTextOrientation();
+
 Q_SIGNALS:
     void typeChanged();
     void optionsChanged();
@@ -223,6 +259,7 @@ Q_SIGNALS:
     void shadowChanged(bool hasShadow);
     void geometryChanged(const QRectF &rect);
     void aspectRatioChanged(qreal ratio);
+    void textOrientationChanged();
 
 private:
     std::unique_ptr<AnnotationToolPrivate> d;

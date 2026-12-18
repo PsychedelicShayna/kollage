@@ -8,7 +8,7 @@
 #include <QQmlEngine>
 
 /*!
- * \inqmlmodule org.kde.kquickimageeditor
+ * \inqmlmodule org.kollage
  * \qmltype QmlPainterPath
  * \brief A class for making QPainterPaths available in QML.
  */
