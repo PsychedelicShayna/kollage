@@ -57,6 +57,9 @@ public:
     LayerId hoveredLayerId = 0;
     bool repaintBaseImage = true;
     bool repaintAnnotations = true;
+    // Where the annotations texture was last drawn, and whether that lies on whole device pixels.
+    QRectF annotationsRect;
+    bool backgroundAligned = true;
     QList<LayerId> overlapCycleStack;
     LayerId overlapCycleSelection = 0;
     int overlapCycleIndex = -1;
@@ -87,6 +90,8 @@ public:
     void setCursorForToolType();
     void resetOverlapCycle();
     void setOverlapCycleFeedback(int current, int total);
+    bool coversWholePixels(const QRectF &rect) const;
+    void checkBackgroundAlignment();
 };
 
 QPointF AnnotationViewportPrivate::inputOffset() const
@@ -119,17 +124,16 @@ public:
     {
         return m_backgroundNode;
     }
-    // Only a view that runs past the canvas needs the background as a texture.
-    QSGImageNode *backgroundImageNode(QQuickWindow *window)
+    QSGImageNode *backgroundImageNode() const
     {
-        if (!m_backgroundImageNode) {
-            m_backgroundImageNode = window->createImageNode();
-            m_backgroundImageNode->setOwnsTexture(true);
-            m_backgroundImageNode->setFiltering(QSGTexture::Linear);
-            m_backgroundImageNode->setMipmapFiltering(QSGTexture::Linear);
-            insertChildNodeBefore(m_backgroundImageNode, m_annotationsNode);
-        }
         return m_backgroundImageNode;
+    }
+    // Only a view whose background a rectangle cannot reproduce gets it as a texture. The node
+    // is attached complete: a renderer may read its texture as soon as it joins the tree.
+    void attachBackgroundImage(QSGImageNode *node)
+    {
+        m_backgroundImageNode = node;
+        insertChildNodeBefore(node, m_annotationsNode);
     }
     void dropBackgroundImage()
     {
@@ -895,29 +899,48 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
 
     setupImageNode(annotationsNode);
 
-    // The canvas background is one colour (AnnotationDocumentPrivate::prepareCanvas fills it),
-    // so it is drawn as a rectangle where the annotations texture lies, instead of as a second
-    // full-size texture to upload, mipmap and sample every frame. Rounding can make the viewed
-    // part of the canvas reach past it; the copy leaves that overhang transparent, and filtering
-    // under any scale turns it into a partly transparent edge. Only then is the background still
-    // drawn from a texture, the same one as before.
+    // The canvas background is one colour (AnnotationDocumentPrivate::prepareCanvas fills it).
+    // Drawn as a texture it was blended under the annotations every frame, and uploaded and
+    // mipmapped on every change; a rectangle where the annotations texture lies costs neither.
+    // A rectangle matches that texture only where both cover whole device pixels: the copy leaves
+    // any part of the view past the canvas transparent, and at a fractional zoom or offset an
+    // antialiased rectangle edge (the software renderer) differs from the image's. Those views
+    // keep the texture.
     const auto background = d->document->canvasBackgroundImage();
+    d->annotationsRect = annotationsNode->rect();
+    d->backgroundAligned = d->coversWholePixels(d->annotationsRect);
     QRectF backgroundRect;
-    if (!background.isNull() && !imageView.isEmpty() && !background.rect().contains(imageView)) {
-        auto backgroundImageNode = node->backgroundImageNode(window);
-        if (!backgroundImageNode->texture() || d->repaintBaseImage) {
+    if (!background.isNull() && !imageView.isEmpty() && (!background.rect().contains(imageView) || !d->backgroundAligned)) {
+        auto backgroundImageNode = node->backgroundImageNode();
+        if (!backgroundImageNode) {
+            backgroundImageNode = window->createImageNode();
+            backgroundImageNode->setOwnsTexture(true);
+            backgroundImageNode->setFiltering(QSGTexture::Linear);
+            backgroundImageNode->setMipmapFiltering(QSGTexture::Linear);
             backgroundImageNode->setTexture(window->createTextureFromImage(getImage(background)));
+            setupImageNode(backgroundImageNode);
+            node->attachBackgroundImage(backgroundImageNode);
+        } else {
+            if (d->repaintBaseImage) {
+                backgroundImageNode->setTexture(window->createTextureFromImage(getImage(background)));
+            }
+            setupImageNode(backgroundImageNode);
         }
-        setupImageNode(backgroundImageNode);
     } else {
         node->dropBackgroundImage();
         if (!background.isNull()) {
-            backgroundRect = annotationsNode->rect();
+            backgroundRect = d->annotationsRect;
         }
     }
     d->repaintBaseImage = false;
-    node->backgroundNode()->setRect(backgroundRect);
-    node->backgroundNode()->setColor(d->document->canvasBackground());
+    auto backgroundNode = node->backgroundNode();
+    if (backgroundNode->rect() != backgroundRect) {
+        backgroundNode->setRect(backgroundRect);
+    }
+    // The canvas was filled through QColor::rgba(), which clamps extended RGB to 8 bits.
+    if (const auto color = QColor::fromRgba(d->document->canvasBackground().rgba()); backgroundNode->color() != color) {
+        backgroundNode->setColor(color);
+    }
 
     return node;
 }
@@ -936,12 +959,46 @@ void AnnotationViewport::itemChange(ItemChange change, const ItemChangeData &val
         d->repaintAnnotations = true;
         update();
     }
+    if (change == ItemScaleHasChanged || change == ItemTransformHasChanged || change == ItemRotationHasChanged) {
+        d->checkBackgroundAlignment();
+    }
     QQuickItem::itemChange(change, value);
+}
+
+void AnnotationViewport::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
+{
+    QQuickItem::geometryChange(newGeometry, oldGeometry);
+    d->checkBackgroundAlignment();
 }
 
 bool AnnotationViewportPrivate::shouldIgnoreInput() const
 {
     return !q->window() || !q->isEnabled() || !document || document->tool()->isNoTool();
+}
+
+bool AnnotationViewportPrivate::coversWholePixels(const QRectF &rect) const
+{
+    if (!q->window()) {
+        return true;
+    }
+    bool ok = false;
+    const auto toScene = q->itemTransform(nullptr, &ok);
+    if (!ok || toScene.type() > QTransform::TxScale) {
+        return false;
+    }
+    const auto dpr = q->window()->effectiveDevicePixelRatio();
+    const auto device = toScene.mapRect(rect);
+    const auto whole = [dpr](qreal value) {
+        return qAbs(value * dpr - std::round(value * dpr)) < 1e-3;
+    };
+    return whole(device.left()) && whole(device.top()) && whole(device.right()) && whole(device.bottom());
+}
+
+void AnnotationViewportPrivate::checkBackgroundAlignment()
+{
+    if (!annotationsRect.isEmpty() && coversWholePixels(annotationsRect) != backgroundAligned) {
+        q->update();
+    }
 }
 
 void AnnotationViewportPrivate::setCursorForToolType()

@@ -127,6 +127,7 @@ protected:
     void keyReleaseEvent(QKeyEvent *event) override;
     QSGNode *updatePaintNode(QSGNode *, UpdatePaintNodeData *) override;
     void itemChange(ItemChange, const ItemChangeData &) override;
+    void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
 
 private:
     QMatrix4x4 documentInputTransform() const;

@@ -34,7 +34,7 @@ target_include_directories(annotationviewportrendertest_bin PRIVATE ../src/annot
 target_link_libraries(annotationviewportrendertest_bin PRIVATE Qt::Test Qt::Quick Kollage)
 ecm_mark_as_test(annotationviewportrendertest_bin)
 add_test(NAME annotationviewportrendertest COMMAND annotationviewportrendertest_bin)
-set_tests_properties(annotationviewportrendertest PROPERTIES TIMEOUT 20 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+set_tests_properties(annotationviewportrendertest PROPERTIES TIMEOUT 20 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_SCALE_FACTOR=1")
 
 # Traits are internal to the library, so the helpers are compiled into the test directly.
 add_executable(annotationtraitstest_bin
