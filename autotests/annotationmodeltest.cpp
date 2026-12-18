@@ -52,11 +52,14 @@ private Q_SLOTS:
     void autoJoinDefaultsOff();
     void flattenedHighlightersKeepTheBackdropBelowThem();
     void paintAccumulatesAcrossGestures();
+    void paintPreviewAndUndoFollowTheTarget();
+    void shortStrokesOnLargeLayer();
     void lostReleaseUsesTheSamePaintPolicy();
     void canvasChangesAreAtomic();
     void selectionAndLockHistory();
     void placementIsOneCancelableEdit();
     void smartAutoJoinAndEditableStrokes();
+    void textAutoJoinBeforeRelease();
     void wrapperNotifiesOnReplacement();
     void groupTransformHandlesEmptyLayers();
     void numberEditsDoNotRewindCounter();
@@ -870,8 +873,12 @@ void AnnotationModelTest::undoCancelsActiveTransform()
     previewMove.translate(0, 7);
     document.applySelectionTransform(previewMove);
     QVERIFY(document.transformActive());
+    const auto depth = document.undoStackDepth();
     document.undo();
     QVERIFY(!document.transformActive());
+    QCOMPARE(document.selectionGeometryBounds(), original.translated(6, 0));
+    QCOMPARE(document.undoStackDepth(), depth);
+    document.undo();
     QCOMPARE(document.selectionGeometryBounds(), original);
 }
 
@@ -1212,6 +1219,108 @@ static void paintStroke(AnnotationDocument &document, int y)
     document.finishItem();
 }
 
+// The process's resident memory in KiB, or 0 where /proc is not available.
+static qint64 residentKiB()
+{
+    QFile status(QStringLiteral("/proc/self/status"));
+    if (!status.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    for (const auto &line : status.readAll().split('\n')) {
+        if (line.startsWith("VmRSS:")) {
+            return line.mid(6).trimmed().split(' ').value(0).toLongLong();
+        }
+    }
+    return 0;
+}
+
+void AnnotationModelTest::paintPreviewAndUndoFollowTheTarget()
+{
+    AnnotationDocument document;
+    QImage base(64, 64, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+    document.setBaseImage(base);
+    const auto paint = document.createRasterLayer();
+    document.tool()->setType(AnnotationTool::FreehandTool);
+    document.tool()->setShadow(false);
+    paintStroke(document, 6);
+    const auto start = document.renderToImage();
+    paintStroke(document, 42);
+    const auto both = document.renderToImage();
+    document.undo();
+    QCOMPARE(document.renderToImage(), start);
+    document.redo();
+    QCOMPARE(document.renderToImage(), both);
+
+    const auto shape = drawRectangle(document, {8, 16, 12, 12}, Qt::blue);
+    document.selectItems({6, 14, 16, 16});
+    QCOMPARE(document.selectedLayerIds(), QVariantList{QVariant::fromValue(shape)});
+    document.selectItems({6, 4, 16, 26});
+    QVERIFY(document.selectedLayerIds().contains(QVariant::fromValue(paint)));
+    document.selectLayer(paint);
+    const auto before = document.renderToImage();
+    document.tool()->setType(AnnotationTool::FreehandTool);
+    document.beginItem({3, 22});
+    // Freehand smooths towards each point, so the second event carries the stroke past x = 40.
+    document.continueItem({55, 22});
+    document.continueItem({55, 22});
+    const auto preview = document.annotationsImage();
+    QCOMPARE(preview.pixelColor(12, 22), QColor(Qt::blue));
+    QCOMPARE(preview.pixelColor(40, 22), QColor(Qt::red)); // Clear of the rectangle's shadow.
+    document.finishItem();
+    // On release the stroke is burned in exactly where it was previewed: under the shape.
+    QCOMPARE(document.annotationsImage().pixelColor(12, 22), QColor(Qt::blue));
+    QCOMPARE(document.annotationsImage().pixelColor(40, 22), QColor(Qt::red));
+    document.undo();
+    QCOMPARE(document.renderToImage(), before);
+    document.redo();
+    QCOMPARE(document.annotationsImage().pixelColor(12, 22), QColor(Qt::blue));
+    QCOMPARE(document.annotationsImage().pixelColor(40, 22), QColor(Qt::red));
+    document.setLayerHidden(shape, true);
+    QCOMPARE(document.renderToImage().pixelColor(12, 22), QColor(Qt::red));
+}
+
+void AnnotationModelTest::shortStrokesOnLargeLayer()
+{
+    AnnotationDocument document;
+    QImage base(1024, 480, QImage::Format_ARGB32_Premultiplied);
+    base.fill(Qt::white);
+    document.setBaseImage(base);
+    const auto id = document.layerModel()->index(0).data(LayerModel::LayerIdRole).toULongLong();
+    document.setLayerLocked(id, false);
+    document.setContentLocked(id, false);
+    document.selectLayer(id);
+    document.tool()->setType(AnnotationTool::FreehandTool);
+    document.tool()->setShadow(false);
+    const auto initial = document.renderToImage();
+    const auto depth = document.undoStackDepth();
+    constexpr int count = 64;
+    // The first stroke turns the screenshot into a paint layer, a whole new raster; after that
+    // each short stroke may keep only its own pixels in history, not another copy of the layer
+    // (almost 2 MiB here, so roughly 120 MiB for the rest of the strokes).
+    paintStroke(document, 6);
+    const auto rssBefore = residentKiB();
+    for (int i = 1; i < count; ++i) {
+        paintStroke(document, 6 + i * 7);
+    }
+    const auto rssAfter = residentKiB();
+    if (rssBefore > 0 && rssAfter > 0) {
+        QVERIFY2(rssAfter - rssBefore < 32 * 1024, qPrintable(QStringLiteral("history grew by %1 KiB").arg(rssAfter - rssBefore)));
+    }
+    QCOMPARE(document.layerCount(), 1);
+    QCOMPARE(document.undoStackDepth(), depth + count);
+    const auto result = document.renderToImage();
+    for (int i = 0; i < count; ++i) {
+        QCOMPARE(result.pixelColor(10, 6 + i * 7), QColor(Qt::red));
+        document.undo();
+    }
+    QCOMPARE(document.renderToImage(), initial);
+    for (int i = 0; i < count; ++i) {
+        document.redo();
+    }
+    QCOMPARE(document.renderToImage(), result);
+}
+
 void AnnotationModelTest::paintAccumulatesAcrossGestures()
 {
     AnnotationDocument document;
@@ -1409,6 +1518,12 @@ void AnnotationModelTest::placementIsOneCancelableEdit()
     QCOMPARE(document.renderToImage().pixelColor(4, 4), QColor(Qt::blue));
     document.undo();
     QCOMPARE(document.renderToImage(), before);
+    // Redo cannot take a pending placement away, even when an earlier edit is redoable.
+    QVERIFY(document.insertImage(image, QPointF(2, 2)));
+    document.redo();
+    QVERIFY(document.placementActive());
+    QCOMPARE(document.redoStackDepth(), 1);
+    document.cancelSelectionTransform();
 
     // With auto-join on, a placement beyond the edge still grows the canvas, in the same edit.
     document.setAutoJoinEnabled(true);
@@ -1421,6 +1536,31 @@ void AnnotationModelTest::placementIsOneCancelableEdit()
     document.undo();
     QCOMPARE(document.canvasRect(), QRectF(0, 0, 32, 32));
     QCOMPARE(document.renderToImage(), before);
+
+    // Delete cancels the paste instead of placing it, then deleting the restored paint target.
+    const auto paint = document.createRasterLayer();
+    paintStroke(document, 14);
+    const auto painted = document.renderToImage();
+    const auto paintedDepth = document.undoStackDepth();
+    QVERIFY(document.insertImage(image, QPointF(2, 2)));
+    document.deleteSelectedItem();
+    QVERIFY(!document.placementActive());
+    QCOMPARE(document.primaryLayerId(), paint);
+    QCOMPARE(document.undoStackDepth(), paintedDepth);
+    QCOMPARE(document.renderToImage(), painted);
+
+    // A command that accepts the placement uses the grown canvas, not the old extent.
+    QVERIFY(document.insertImage(image, QPointF(28, 2)));
+    QMatrix4x4 mirror;
+    mirror.scale(-1, 1);
+    document.applyTransform(mirror);
+    QVERIFY(!document.placementActive());
+    QCOMPARE(document.renderToImage().width(), 36);
+    QCOMPARE(document.renderToImage().pixelColor(1, 4), QColor(Qt::blue));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(34, 4), QColor(Qt::blue));
+    document.undo();
+    QCOMPARE(document.renderToImage(), painted);
 }
 
 void AnnotationModelTest::smartAutoJoinAndEditableStrokes()
@@ -1896,6 +2036,23 @@ void AnnotationModelTest::clearingKeepsOrDropsTheBase()
     QVERIFY(layerCount.count() >= 1);
     QCOMPARE(document.renderToImage().pixelColor(4, 4), QColor(Qt::red));
 
+    // Clearing an unlocked base must not commit its still-cancelable preview.
+    document.setLayerLocked(baseId, false);
+    document.setPropertyLocked(baseId, false);
+    document.selectLayer(baseId);
+    const auto before = document.renderToImage();
+    QVERIFY(document.beginSelectionTransform());
+    QMatrix4x4 move;
+    move.translate(3, 0);
+    document.applySelectionTransform(move);
+    QVERIFY(document.annotationsImage() != before);
+    QSignalSpy repaint(&document, &AnnotationDocument::repaintNeeded);
+    document.clearAnnotations();
+    QCOMPARE(repaint.size(), 1);
+    QVERIFY(!document.transformActive());
+    QCOMPARE(document.undoStackDepth(), 0);
+    QCOMPARE(document.renderToImage(), before);
+
     // Clearing the document leaves nothing: no canvas, no image, no pixel ratio of its own.
     QSignalSpy dpr(&document, &AnnotationDocument::imageDprChanged);
     document.clear();
@@ -2312,6 +2469,33 @@ void AnnotationModelTest::everyEditAnnouncesARepaint()
     repaint.clear();
     document.clearAnnotations();
     QCOMPARE(repaint.count(), 1);
+
+    drawRectangle(document, {2, 2, 4, 4}, Qt::red);
+    QVERIFY(!document.annotationsImage().isNull()); // Consume the pending repaint.
+    repaint.clear();
+    QVERIFY(document.setBaseImage(filledImage({32, 32}, Qt::white)));
+    QCOMPARE(repaint.size(), 1);
+    QCOMPARE(repaint.first().first().value<AnnotationDocument::RepaintTypes>(), AnnotationDocument::RepaintType::All);
+    QCOMPARE(viewport.voidTone(), whiteTone);
+}
+
+void AnnotationModelTest::textAutoJoinBeforeRelease()
+{
+    AnnotationDocument document;
+    document.setBaseImage(filledImage({96, 64}, Qt::white));
+    const auto paint = document.createRasterLayer();
+    document.setAutoJoinEnabled(true);
+    document.tool()->setType(AnnotationTool::TextTool);
+    document.beginItem({12, 24});
+    document.selectedItemWrapper()->setText(QStringLiteral("A"));
+    QVERIFY(document.selectedItemWrapper()->commitChanges()); // TextTool commits the first character immediately.
+    document.finishItem();
+    document.tool()->setType(AnnotationTool::SelectTool);
+    // The text is burned into the paint layer: one layer fewer, and its glyph still shows.
+    QCOMPARE(document.layerCount(), 2);
+    QCOMPARE(document.layerModel()->index(0).data(LayerModel::LayerIdRole).toULongLong(), paint);
+    QCOMPARE(document.layerModel()->index(0).data(LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
+    QVERIFY(document.renderToImage() != filledImage({96, 64}, Qt::white).convertToFormat(document.renderToImage().format()));
 }
 
 void AnnotationModelTest::lockedTextIsNeverJoined()
@@ -2472,6 +2656,13 @@ void AnnotationModelTest::hiddenLayersCannotTransform()
     QCOMPARE(document.primaryLayerId(), rect);
     QVERIFY(!document.beginSelectionTransform());
     QVERIFY(!document.transformActive());
+    const auto bounds = document.selectionGeometryBounds();
+    QMatrix4x4 move;
+    move.translate(10, 0);
+    document.selectedItemWrapper()->applyTransform(move);
+    QVERIFY(!document.selectedItemWrapper()->commitChanges());
+    document.setLayerHidden(rect, false);
+    QCOMPARE(document.selectionGeometryBounds(), bounds);
 }
 
 void AnnotationModelTest::undoAfterClearKeepsOrientation()

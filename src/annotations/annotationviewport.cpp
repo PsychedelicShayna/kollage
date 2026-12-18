@@ -488,8 +488,8 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
 {
     using Gesture = AnnotationViewportPrivate::Gesture;
     const bool transient = event->button() == Qt::RightButton && event->modifiers().testFlag(Qt::ShiftModifier);
-    if (!window() || !isEnabled() || !d->document || d->gesture != Gesture::None || event->buttons() != event->button()
-        || (!transient && (event->button() != Qt::LeftButton || d->shouldIgnoreInput()))) {
+    if (!window() || !isEnabled() || !d->document || d->gesture != Gesture::None || event->buttons() != event->button() || d->shouldIgnoreInput()
+        || (!transient && event->button() != Qt::LeftButton)) {
         QQuickItem::mousePressEvent(event);
         return;
     }
@@ -506,7 +506,9 @@ void AnnotationViewport::mousePressEvent(QMouseEvent *event)
             return;
         }
         d->gesture = transient ? Gesture::TransientMove : Gesture::Select;
-        d->pressInsideSelection = !transient && doc->selectionBounds().contains(documentPosition);
+        // The selection's bounds take a drag only when the selection can actually move; a
+        // locked or hidden selection lets the press reach what lies under it (D30/D32).
+        d->pressInsideSelection = !transient && doc->d->canMove(doc->d->selectedIds) && doc->selectionBounds().contains(documentPosition);
         d->shiftClick = !transient && event->modifiers().testFlag(Qt::ShiftModifier);
     } else if (doc->tool()->isCreationTool() && !doc->transformActive()) {
         const auto hit = toolType == AnnotationTool::TextTool ? doc->d->itemAt(transform.mapRect(forgivingHitRect(position))) : nullptr;
@@ -740,9 +742,14 @@ void AnnotationViewport::keyPressEvent(QKeyEvent *event)
     }
 
     const auto wrapper = d->document->selectedItemWrapper();
-    const auto selectedOptions = wrapper->options();
     const auto toolType = d->document->tool()->type();
-    if (wrapper->hasSelection()) {
+    if (event->matches(QKeySequence::Cancel)
+        && (d->gesture == AnnotationViewportPrivate::Gesture::Move || d->gesture == AnnotationViewportPrivate::Gesture::TransientMove)) {
+        // Esc during an ordinary drag puts the objects back, as it does during a transform.
+        d->document->d->cancelMove();
+        d->clearPointerGesture();
+        event->accept();
+    } else if (wrapper->hasSelection()) {
         if (event->matches(QKeySequence::Cancel)) {
             if (d->document->transformActive()) {
                 finishPointerGesture();
@@ -758,11 +765,9 @@ void AnnotationViewport::keyPressEvent(QKeyEvent *event)
             finishPointerGesture();
             d->document->commitSelectionTransform();
             event->accept();
-        } else if (event->matches(QKeySequence::Delete) //
-                   && toolType == AnnotationTool::SelectTool //
-                   && (!selectedOptions.testFlag(AnnotationTool::TextOption) || wrapper->text().isEmpty())) {
-            // Only use delete shortcut when not using the text tool.
-            // We don't want users trying to delete text to accidentally delete the item.
+        } else if (event->matches(QKeySequence::Delete) && toolType == AnnotationTool::SelectTool) {
+            // Text is only edited with the Text tool, so under Select, Delete removes the
+            // selected objects, text included (spectacular#18).
             d->document->deleteSelectedItem();
             event->accept();
         }

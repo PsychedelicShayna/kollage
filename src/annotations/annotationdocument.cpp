@@ -76,7 +76,8 @@ AnnotationDocument::AnnotationDocument(QObject *parent)
     connect(this, &AnnotationDocument::layersReset, this, updateLayerCount);
     connect(d->tool, &AnnotationTool::typeChanged, this, [this] {
         // Switching tool ends whatever the previous tool was doing: a gesture whose release has
-        // not arrived yet finishes under the plan it began with, and a transform session commits.
+        // not arrived yet finishes under the plan it began with, a transform session commits, and
+        // an empty text box, which only the text tool could fill, is dropped.
         if (d->creationInProgress) {
             finishItem();
         }
@@ -84,6 +85,7 @@ AnnotationDocument::AnnotationDocument(QObject *parent)
             commitSelectionTransform();
         }
         d->runDeferredJoin();
+        d->discardPendingScaffolding();
     });
 }
 
@@ -228,14 +230,22 @@ void AnnotationDocumentPrivate::applyCanvas(PreparedCanvas prepared, const std::
     setRepaintRegion();
 }
 
-bool AnnotationDocumentPrivate::setCanvas(const QRectF &rect, qreal dpr, const std::optional<QMatrix4x4> &newTransform)
+bool AnnotationDocumentPrivate::dropUncommittedState()
 {
-    auto prepared = prepareCanvas({rect, canvasBackground, dpr});
-    if (!prepared) {
-        return false;
-    }
-    applyCanvas(std::move(*prepared), newTransform);
-    return true;
+    const bool sessionChanged = transformActive || placementActive;
+    creationInProgress = false;
+    creationPlan = {};
+    // An eraser stroke in progress is never a layer: it simply ends (D26).
+    eraserStroke.reset();
+    deferredJoinId = 0;
+    groupTempItems.clear();
+    transformActive = false;
+    placementActive = false;
+    moveActive = false;
+    // Nothing open is recorded: the wrapper's preview goes with it, and the whole canvas is
+    // repainted by the caller, so the reset is not announced separately.
+    selectedItemWrapper->d->reset(false);
+    return sessionChanged;
 }
 
 void AnnotationDocumentPrivate::resetCanvas()
@@ -372,14 +382,7 @@ bool AnnotationDocument::setBaseImage(const QImage &image)
     const auto depthsBefore = std::pair{d->history.undoDepth(), d->history.redoDepth()};
     const bool wasModified = d->history.isModified();
     Q_EMIT layersAboutToReset();
-    d->creationInProgress = false;
-    d->eraserStroke.reset();
-    d->deferredJoinId = 0;
-    d->groupTempItems.clear();
-    const bool sessionChanged = d->transformActive || d->placementActive;
-    d->transformActive = false;
-    d->placementActive = false;
-    d->moveActive = false;
+    const bool sessionChanged = d->dropUncommittedState();
     d->history.clearLists();
     d->historyBaseTransform = {};
     d->setSelection({}, true, true);
@@ -425,10 +428,7 @@ void AnnotationDocument::setCanvasBackground(const QColor &background)
     }
     // On a real canvas it changes exported pixels, so it is an undoable edit. Anything still open
     // is recorded first, under the background it was made on.
-    commitSelectionTransform();
-    d->commitMove();
-    d->selectedItemWrapper->commitChanges();
-    if (!d->discardPendingScaffolding()) {
+    if (!d->settleOpenEdits()) {
         return;
     }
     auto after = d->canvasState();
@@ -464,7 +464,7 @@ bool AnnotationDocument::setBaseImage(const QUrl &localFile)
 
 void AnnotationDocument::cropCanvas(const QRectF &cropRect)
 {
-    if (cropRect.isEmpty()) {
+    if (cropRect.isEmpty() || !d->settleOpenEdits()) {
         return;
     }
     resizeCanvas(cropRect.translated(d->canvasRect.topLeft()).intersected(d->canvasRect));
@@ -472,7 +472,8 @@ void AnnotationDocument::cropCanvas(const QRectF &cropRect)
 
 bool AnnotationDocument::resizeCanvas(const QRectF &rect)
 {
-    if (rect.isEmpty()) {
+    // An open placement may still grow the canvas; settle it before comparing against it.
+    if (rect.isEmpty() || !d->settleOpenEdits()) {
         return false;
     }
     const CanvasState state{snapOutward(rect, d->imageDpr), d->canvasBackground, d->imageDpr};
@@ -504,20 +505,11 @@ QMatrix4x4 AnnotationDocument::inputTransform() const
     return d->inputTransform;
 }
 
-void AnnotationDocumentPrivate::setTransform(const QMatrix4x4 &newTransform)
-{
-    if (transform == newTransform) {
-        return;
-    }
-    // NOTE: the order of arguments for operator* is important.
-    // With a different order, the wrong scale/shear would be applied to translations.
-    auto diffTransform = invertedTransform * newTransform;
-    setCanvas(diffTransform.mapRect(canvasRect), imageDpr, newTransform);
-}
-
 void AnnotationDocument::applyTransform(const QMatrix4x4 &matrix)
 {
-    if (matrix.isIdentity()) {
+    // The new canvas is derived from the current one, so anything that can still grow it (an
+    // open placement) is settled first.
+    if (matrix.isIdentity() || !d->settleOpenEdits()) {
         return;
     }
     auto newItem = std::make_shared<HistoryItem>();
@@ -536,24 +528,21 @@ void AnnotationDocument::clearAnnotations()
     const auto keptBase = base ? std::make_shared<HistoryItem>(*base) : nullptr;
     const bool wasModified = d->history.isModified();
     const auto depthsBefore = std::pair{d->history.undoDepth(), d->history.redoDepth()};
+    // Growth a placement or transform showed was never recorded (D34): the cleared history
+    // starts from the committed canvas, not from the preview.
+    const auto committedCanvas = d->history.canvasState();
     Q_EMIT layersAboutToReset();
-    d->creationInProgress = false;
-    d->eraserStroke.reset();
-    d->deferredJoinId = 0;
-    d->groupTempItems.clear();
-    const bool sessionChanged = d->transformActive || d->placementActive;
-    d->transformActive = false;
-    d->placementActive = false;
-    d->moveActive = false;
-    // A session's shown growth was never recorded; the cleared history starts from what was.
-    d->restoreCommittedCanvas();
+    const bool sessionChanged = d->dropUncommittedState();
     d->history.clearLists();
     // The canvas keeps its orientation; undoing a later rotation has to come back to it.
     d->historyBaseTransform = d->transform;
-    d->history.setCanvasState(d->canvasState());
+    d->history.setCanvasState(committedCanvas);
     if (keptBase) {
         d->history.layerStore().insert(0, keptBase);
     }
+    // Put the shown canvas back only once the stack is rebuilt, so a canvas change announces
+    // the cleared document once and the repaint below is not a second announcement.
+    d->syncCanvasToHistory(std::nullopt);
     d->tool->resetNumber();
     d->setSelection({}, true, true);
     Q_EMIT layersReset();
@@ -850,9 +839,7 @@ LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targe
     if (image.isNull() || targetRect.isEmpty()) {
         return {};
     }
-    commitSelectionTransform();
-    d->selectedItemWrapper->commitChanges();
-    if (!d->discardPendingScaffolding()) {
+    if (!d->settleOpenEdits()) {
         return {};
     }
     // Switch tool first: a tool change settles sessions, and this one is about to start.
@@ -863,9 +850,7 @@ LayerId AnnotationDocument::insertImage(const QImage &image, const QRectF &targe
         d->autoJoinEnabled ? d->resolvePaintTarget(false).value_or(AnnotationDocumentPrivate::PaintPlan{}) : AnnotationDocumentPrivate::PaintPlan{};
 
     auto item = makeImageLayer(image, targetRect);
-    Q_EMIT layersAboutToReset();
-    const auto begun = d->history.beginLayer(item);
-    Q_EMIT layersReset();
+    const auto begun = d->beginPendingLayer(item, plan);
     if (!begun) {
         return {};
     }
@@ -1024,9 +1009,7 @@ LayerId AnnotationDocument::embedImage(const QImage &image, const QRectF &target
         return {};
     }
 
-    commitSelectionTransform();
-    d->selectedItemWrapper->commitChanges();
-    if (!d->discardPendingScaffolding()) {
+    if (!d->settleOpenEdits()) {
         return {};
     }
     // Embedding is painting an image: it goes wherever a raster tool would paint (D39 → D26).
@@ -1087,6 +1070,22 @@ HistoryItem::shared_ptr AnnotationDocumentPrivate::popCurrentItem()
     return item;
 }
 
+HistoryItem::shared_ptr AnnotationDocumentPrivate::beginPendingLayer(const HistoryItem::shared_ptr &item, const PaintPlan &plan)
+{
+    // The layer model counts pending layers, so the row appears here rather than at commit.
+    Q_EMIT q->layersAboutToReset();
+    const auto begun = history.beginLayer(item);
+    if (begun && plan.kind == PaintPlan::Into) {
+        // Preview the item where it will be burned in, directly above its target, so what lies
+        // over it, and what an effect samples under it, match the result.
+        if (const auto targetIndex = history.layerStore().indexOf(plan.targetId); targetIndex >= 0) {
+            history.layerStore().reorder(begun->id, targetIndex + 1);
+        }
+    }
+    Q_EMIT q->layersReset();
+    return begun;
+}
+
 bool AnnotationDocumentPrivate::discardPendingScaffolding()
 {
     acceptPlacement();
@@ -1113,6 +1112,14 @@ bool AnnotationDocumentPrivate::discardPendingScaffolding()
     }
     popCurrentItem();
     return !history.pendingItem();
+}
+
+bool AnnotationDocumentPrivate::settleOpenEdits()
+{
+    q->commitSelectionTransform();
+    commitMove();
+    selectedItemWrapper->commitChanges();
+    return discardPendingScaffolding();
 }
 
 bool AnnotationDocumentPrivate::contentLocked(const LayerRecord &layer) const
@@ -1376,8 +1383,10 @@ bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requested
     auto plan = requestedPlan;
     const auto target = plan.kind == PaintPlan::Into ? store.find(plan.targetId) : nullptr;
     if (plan.kind == PaintPlan::Into && (!target || target == pending)) {
-        // The target disappeared during the gesture; paint still lands on a layer of its own.
+        // The target disappeared during the gesture; paint still lands on a layer of its own,
+        // on top, where a new paint layer goes.
         plan = {PaintPlan::NewPaintLayer, 0};
+        store.reorder(pending->id, store.size() - 1);
     }
     const bool wasModified = history.isModified();
     History::ListsChangedResult result;
@@ -1437,10 +1446,13 @@ bool AnnotationDocumentPrivate::finishPendingWithPlan(const PaintPlan &requested
         HistoryItem joined = *target;
         makeRaster(joined, bounds, pixels);
         HistoryTransaction transaction;
-        transaction.item = std::make_shared<HistoryItem>(joined);
+        transaction.item = target;
         transaction.selectionBefore = history.selectionState();
         transaction.selectionAfter = selectionAfter ? selectionAfter : transaction.selectionBefore;
-        transaction.deltas.append(AutoJoinLayer{*target, joined, pending->id});
+        // Only the pixels the gesture changed are kept for undo, not a copy of the whole layer.
+        AutoJoinLayer change{*target, joined, pending->id};
+        History::compactRasterChange(change);
+        transaction.deltas.append(std::move(change));
         if (canvas) {
             transaction.deltas.append(ResizeCanvas{history.canvasState(), *canvas});
         }
@@ -1502,8 +1514,10 @@ bool AnnotationDocumentPrivate::joinRecordedLayer(LayerId id, const PaintPlan &r
         }
         HistoryItem joined = *target;
         makeRaster(joined, bounds, pixels);
+        AutoJoinLayer change{*target, joined, 0};
+        History::compactRasterChange(change);
         transaction.deltas.append(RemoveLayer{*source, sourceIndex});
-        transaction.deltas.append(UpdateLayer{*target, joined, targetIndex});
+        transaction.deltas.append(std::move(change));
     } else if (plan.kind == PaintPlan::NewPaintLayer) {
         const auto bounds = snapOutward(source->renderRect(), imageDpr);
         const auto pixels = bakeRange(sourceIndex, sourceIndex + 1, bounds);
@@ -1695,12 +1709,19 @@ void AnnotationDocument::undo()
         d->cancelPlacement();
         return;
     }
+    if (d->transformActive) {
+        // Likewise an open transform session: undo cancels it, and the edit before it stays.
+        cancelSelectionTransform();
+        return;
+    }
+    if (d->moveActive) {
+        d->cancelMove();
+        return;
+    }
     if (d->creationInProgress) {
         return;
     }
     d->deferredJoinId = 0;
-    cancelSelectionTransform();
-    d->cancelMove();
     if (!d->discardPendingScaffolding()) {
         return;
     }
@@ -1734,16 +1755,12 @@ void AnnotationDocument::undo()
 
 void AnnotationDocument::redo()
 {
-    if (d->placementActive) {
-        d->cancelPlacement();
-        return;
-    }
-    if (d->creationInProgress) {
+    if (d->placementActive || d->transformActive || d->moveActive || d->creationInProgress) {
+        // Redo would record over a session or gesture that is still open; it waits until that
+        // has been placed, committed or cancelled.
         return;
     }
     d->deferredJoinId = 0;
-    cancelSelectionTransform();
-    d->cancelMove();
     if (!d->discardPendingScaffolding()) {
         return;
     }
@@ -1910,10 +1927,7 @@ void AnnotationDocument::beginItem(const QPointF &point)
     Traits::initOptTuple(temp.traits());
 
     auto newItem = std::make_shared<HistoryItem>(std::move(temp));
-    // The layer model counts pending layers, so the row appears here rather than at commit.
-    Q_EMIT layersAboutToReset();
-    const auto begun = d->history.beginLayer(newItem);
-    Q_EMIT layersReset();
+    const auto begun = d->beginPendingLayer(newItem, plan);
     if (!begun) {
         // Nothing was registered. Arming the gesture anyway would point continueItem() and
         // finishItem() at whatever layer is pending, and select an item that does not exist.
@@ -2151,58 +2165,6 @@ void AnnotationDocument::toggleLayerSelection(LayerId id)
     d->setSelection(selection);
 }
 
-void AnnotationDocument::selectItems(const QRectF &rect)
-{
-    commitSelectionTransform();
-    SelectionState selection;
-    selection.explicitTarget = true;
-    QPainterPath target;
-    target.addRect(rect.normalized());
-    const auto &layers = d->history.layerStore().layers();
-    for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
-        const auto item = d->renderedLayer(*it);
-        // The rubber band picks what a click could pick: nothing hidden, nothing layer-locked.
-        if (item && !(*it)->hidden && !(*it)->layerLocked && item->visibleTraits() && Traits::interactivePath(item->traits()).intersects(target)) {
-            selection.ids.append(item->id);
-        }
-    }
-    selection.primary = selection.ids.value(0);
-    d->setSelection(selection);
-}
-
-void AnnotationDocument::deselectItem()
-{
-    commitSelectionTransform();
-    d->setSelection({});
-}
-
-void AnnotationDocument::deleteSelectedItem()
-{
-    commitSelectionTransform();
-    if (!d->discardPendingScaffolding()) {
-        return;
-    }
-    if (d->selectedIds.isEmpty()) {
-        return;
-    }
-    const auto before = d->selectionState();
-    HistoryTransaction transaction;
-    transaction.selectionBefore = before;
-    transaction.selectionAfter = SelectionState{};
-    transaction.item = d->history.layerStore().find(before.primary);
-    const auto &layers = d->history.layerStore().layers();
-    for (qsizetype index = layers.size() - 1; index >= 0; --index) {
-        const auto &layer = layers[index];
-        if (layer && before.ids.contains(layer->id) && !layer->layerLocked) {
-            transaction.deltas.append(RemoveLayer{*layer, index});
-        }
-    }
-    if (transaction.deltas.isEmpty()) {
-        return;
-    }
-    d->commitTransaction(std::move(transaction));
-}
-
 // Whether a raster layer has any visible pixel under the hit rectangle, found through the same
 // quad mapping that draws it. Undecidable cases count as a hit, as the outline did before.
 static bool rasterPixelsAt(const HistoryItem &item, const QRectF &rect)
@@ -2224,15 +2186,79 @@ static bool rasterPixelsAt(const HistoryItem &item, const QRectF &rect)
         return true;
     }
     const QRectF probe = rect.isNull() ? QRectF(rect.topLeft(), QSizeF(0.5, 0.5)) : rect;
-    const QRect area = toCanvas.inverted().mapRect(probe).toAlignedRect().intersected(pixels.rect());
+    const auto toPixels = toCanvas.inverted();
+    const QRect area = toPixels.mapRect(probe).toAlignedRect().intersected(pixels.rect());
+    // Under a rotation or shear the bounding box of the mapped probe takes in pixels the probe
+    // never touches, so a pixel then counts only when its centre lies inside the probe itself.
+    const bool skewed = toPixels.type() > QTransform::TxScale && !rect.isNull();
+    const QPolygonF footprint = skewed ? toPixels.map(QPolygonF(probe)) : QPolygonF();
     for (int y = area.top(); y <= area.bottom(); ++y) {
         for (int x = area.left(); x <= area.right(); ++x) {
-            if (qAlpha(pixels.pixel(x, y)) > 0) {
+            if (qAlpha(pixels.pixel(x, y)) > 0 && (!skewed || footprint.containsPoint(QPointF(x + 0.5, y + 0.5), Qt::OddEvenFill))) {
                 return true;
             }
         }
     }
     return false;
+}
+
+void AnnotationDocument::selectItems(const QRectF &rect)
+{
+    commitSelectionTransform();
+    SelectionState selection;
+    selection.explicitTarget = true;
+    QPainterPath target;
+    target.addRect(rect.normalized());
+    const auto &layers = d->history.layerStore().layers();
+    for (auto it = layers.crbegin(); it != layers.crend(); ++it) {
+        const auto item = d->renderedLayer(*it);
+        // The rubber band picks what a click could pick: nothing hidden, nothing layer-locked,
+        // and of a paint layer only its paint, not the empty box around it.
+        if (item && !(*it)->hidden && !(*it)->layerLocked && item->visibleTraits() && Traits::interactivePath(item->traits()).intersects(target)
+            && (item->kind != LayerKind::Raster || rasterPixelsAt(*item, rect.normalized()))) {
+            selection.ids.append(item->id);
+        }
+    }
+    selection.primary = selection.ids.value(0);
+    d->setSelection(selection);
+}
+
+void AnnotationDocument::deselectItem()
+{
+    commitSelectionTransform();
+    d->setSelection({});
+}
+
+void AnnotationDocument::deleteSelectedItem()
+{
+    if (d->placementActive) {
+        // Deleting the image being placed takes the paste back; accepting it first would place
+        // it, or delete the selection the placement restores.
+        d->cancelPlacement();
+        return;
+    }
+    if (!d->settleOpenEdits()) {
+        return;
+    }
+    if (d->selectedIds.isEmpty()) {
+        return;
+    }
+    const auto before = d->selectionState();
+    HistoryTransaction transaction;
+    transaction.selectionBefore = before;
+    transaction.selectionAfter = SelectionState{};
+    transaction.item = d->history.layerStore().find(before.primary);
+    const auto &layers = d->history.layerStore().layers();
+    for (qsizetype index = layers.size() - 1; index >= 0; --index) {
+        const auto &layer = layers[index];
+        if (layer && before.ids.contains(layer->id) && !layer->layerLocked) {
+            transaction.deltas.append(RemoveLayer{*layer, index});
+        }
+    }
+    if (transaction.deltas.isEmpty()) {
+        return;
+    }
+    d->commitTransaction(std::move(transaction));
 }
 
 QList<LayerId> AnnotationDocument::itemsAt(const QRectF &rect) const
@@ -2362,9 +2388,7 @@ bool AnnotationDocument::canMergeSelection() const
 
 LayerId AnnotationDocument::mergeSelectedItems()
 {
-    commitSelectionTransform();
-    d->selectedItemWrapper->commitChanges();
-    if (!d->discardPendingScaffolding()) {
+    if (!d->settleOpenEdits()) {
         return {};
     }
     if (!canMergeSelection()) {
@@ -2416,7 +2440,10 @@ QPainterPath AnnotationDocument::selectionPath() const
         path.addRect(selectionBounds());
         return path;
     }
-    return d->selectedItemWrapper->mousePath();
+    // The rendered layer, so the outline follows an ordinary move preview as well as a
+    // transform session or property edit held by the wrapper.
+    const auto item = d->renderedLayer(d->history.layerStore().find(d->primaryId));
+    return item ? Traits::interactivePath(item->traits()) : QPainterPath{};
 }
 
 void AnnotationDocument::selectLayer(LayerId id)
@@ -2557,6 +2584,17 @@ static bool commitTemporaryItems(AnnotationDocumentPrivate *d)
     return d->commitTransaction(std::move(transaction), movedSelection);
 }
 
+bool AnnotationDocumentPrivate::canMove(const QList<LayerId> &ids) const
+{
+    if (ids.isEmpty()) {
+        return false;
+    }
+    return std::all_of(ids.cbegin(), ids.cend(), [this](LayerId id) {
+        const auto layer = history.layerStore().find(id);
+        return layer && !propertyLocked(*layer) && !layer->hidden;
+    });
+}
+
 void AnnotationDocumentPrivate::previewMove(const QPointF &delta, LayerId transientId)
 {
     if (delta.isNull() || transformActive) {
@@ -2564,17 +2602,16 @@ void AnnotationDocumentPrivate::previewMove(const QPointF &delta, LayerId transi
     }
     if (!moveActive) {
         const auto ids = transientId ? QList<LayerId>{transientId} : selectedIds;
-        if (ids.isEmpty()) {
+        // Everything moves together or nothing moves (D32): one frozen member stops the drag.
+        if (!canMove(ids)) {
             return;
         }
-        // Everything moves together or nothing moves (D32): one frozen member stops the drag.
-        for (const auto id : ids) {
-            const auto layer = history.layerStore().find(id);
-            if (!layer || propertyLocked(*layer) || layer->hidden) {
-                return;
-            }
-        }
+        // The move is recorded as an ordinary transaction, which history refuses while a layer
+        // is pending, so an empty text box left behind is dropped now rather than on release.
         selectedItemWrapper->commitChanges();
+        if (!discardPendingScaffolding()) {
+            return;
+        }
         for (const auto id : ids) {
             const auto layer = history.layerStore().find(id);
             if (layer && std::get<Traits::Geometry::Opt>(layer->traits())) {
@@ -2727,9 +2764,7 @@ void AnnotationDocument::rasterizeLayer(LayerId id)
     // Rasterizing renders the layer as it currently looks, and what it currently looks like
     // includes an open transform session and any uncommitted wrapper edit. Settle both first,
     // or the bake is taken at stale bounds.
-    commitSelectionTransform();
-    d->selectedItemWrapper->commitChanges();
-    if (!d->discardPendingScaffolding()) {
+    if (!d->settleOpenEdits()) {
         return;
     }
     const auto source = d->history.layerStore().find(id);
@@ -2772,10 +2807,7 @@ bool AnnotationDocumentPrivate::setLayerState(LayerId id, const LayerState &stat
     }
     // Locks and visibility are edits in their own right. Settle anything still open first, so
     // that it is recorded under the state it was made in.
-    q->commitSelectionTransform();
-    commitMove();
-    selectedItemWrapper->commitChanges();
-    if (!discardPendingScaffolding()) {
+    if (!settleOpenEdits()) {
         return false;
     }
     HistoryTransaction transaction;
@@ -2848,8 +2880,7 @@ void AnnotationDocumentPrivate::notifyLayerLocksChanged()
 
 LayerId AnnotationDocument::createRasterLayer()
 {
-    commitSelectionTransform();
-    if (!d->discardPendingScaffolding()) {
+    if (!d->settleOpenEdits()) {
         return {};
     }
     auto layer = std::make_shared<HistoryItem>();
@@ -2901,10 +2932,7 @@ bool AnnotationDocumentPrivate::addItem(const HistoryItem::shared_ptr &item,
 bool AnnotationDocumentPrivate::reorderLayer(LayerId id, qsizetype index)
 {
     // Like every other edit, reordering first records anything still open.
-    q->commitSelectionTransform();
-    commitMove();
-    selectedItemWrapper->commitChanges();
-    if (!discardPendingScaffolding()) {
+    if (!settleOpenEdits()) {
         return false;
     }
     const bool wasModified = history.isModified();
@@ -3071,7 +3099,8 @@ void SelectedItemWrapper::applyTransform(const QMatrix4x4 &matrix)
 {
     auto selectedItem = d->selectedItem.lock();
     auto &temp = d->document->d->tempItem;
-    if (!selectedItem || !temp || matrix.isIdentity() || !d->canEditProperties()) {
+    // A hidden layer is inert (D32), whichever route asks to move it.
+    if (!selectedItem || !temp || matrix.isIdentity() || !d->canEditProperties() || selectedItem->hidden) {
         return;
     }
     auto appliedTransform = matrix.toTransform();
@@ -3128,7 +3157,17 @@ bool SelectedItemWrapper::commitChanges()
             return false;
         }
         d->document->d->repaintAfterEdit(AnnotationDocument::RepaintType::Annotations);
-        d->document->d->creationInProgress = false;
+        if (d->document->d->creationInProgress) {
+            // The first character arrived before the release, so finishItem() will not see this
+            // gesture: its auto-join plan waits for the end of editing from here (D29).
+            auto &doc = *d->document->d;
+            doc.creationInProgress = false;
+            if (doc.creationPlan.kind != AnnotationDocumentPrivate::PaintPlan::Layer) {
+                doc.deferredJoinId = pendingItem->id;
+                doc.deferredJoinPlan = doc.creationPlan;
+            }
+            doc.creationPlan = {};
+        }
         d->reset();
         d->setSelectedItem(pendingItem);
         d->document->d->emitHistorySignals(result, wasModified);
@@ -3144,7 +3183,7 @@ bool SelectedItemWrapper::commitChanges()
     return true;
 }
 
-bool SelectedItemWrapperPrivate::reset()
+bool SelectedItemWrapperPrivate::reset(bool repaint)
 {
     auto &temp = document->d->tempItem;
     // The selected item can expire under the wrapper (the document was replaced) while its
@@ -3156,9 +3195,11 @@ bool SelectedItemWrapperPrivate::reset()
     auto selectedItem = this->selectedItem.lock();
     if (selectedItem) {
         selectionChanged = true;
-        document->d->setRepaintRegion(selectedItem->renderRect());
+        if (repaint) {
+            document->d->setRepaintRegion(selectedItem->renderRect());
+        }
     }
-    if (temp) {
+    if (temp && repaint) {
         document->d->setRepaintRegion(temp->renderRect());
     }
     temp.reset();

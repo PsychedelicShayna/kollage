@@ -92,6 +92,7 @@ AnimatedLoader {
                 id: pointer
                 property point lastDocumentPos
                 property int effectiveEdges
+                property point pivot
 
                 anchors.fill: parent
                 acceptedButtons: Qt.LeftButton
@@ -116,6 +117,8 @@ AnimatedLoader {
                     root.viewport.forceActiveFocus(Qt.MouseFocusReason)
                     lastDocumentPos = documentPoint(mouse)
                     effectiveEdges = handle.edges
+                    const bounds = root.document.selectionGeometryBounds
+                    pivot = Qt.point(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
                 }
                 // D34: a released handle grows the canvas shown to contain the result.
                 onReleased: root.document.growCanvasToSelection()
@@ -144,22 +147,26 @@ AnimatedLoader {
                         return
                     }
 
-                    const bounds = root.document.selectionGeometryBounds
-                    const cx = bounds.x + bounds.width / 2
-                    const cy = bounds.y + bounds.height / 2
-                    const ax = previous.x - cx
-                    const ay = previous.y - cy
-                    const bx = current.x - cx
-                    const by = current.y - cy
+                    // Rotate about the centre the selection had when the handle was pressed. The
+                    // document turns each step about the current centre, which moves as an uneven
+                    // selection turns, so the step is conjugated back onto the fixed pivot.
+                    const ax = previous.x - pivot.x
+                    const ay = previous.y - pivot.y
+                    const bx = current.x - pivot.x
+                    const by = current.y - pivot.y
                     if ((ax === 0 && ay === 0) || (bx === 0 && by === 0)) {
                         return
                     }
                     // atan2(cross, dot) gives the signed incremental angle across the ±180° seam.
                     const angle = Math.atan2(ax * by - ay * bx, ax * bx + ay * by) * 180 / Math.PI
                     if (angle !== 0 && Number.isFinite(angle)) {
+                        const bounds = root.document.selectionGeometryBounds
+                        const cx = bounds.x + bounds.width / 2
+                        const cy = bounds.y + bounds.height / 2
                         let matrix = Qt.matrix4x4()
+                        matrix.translate(Qt.vector3d(pivot.x - cx, pivot.y - cy, 0))
                         matrix.rotate(angle, Qt.vector3d(0, 0, 1))
-                        // The document applies this delta about the geometry centre.
+                        matrix.translate(Qt.vector3d(cx - pivot.x, cy - pivot.y, 0))
                         root.document.applySelectionTransform(matrix)
                     }
                 }

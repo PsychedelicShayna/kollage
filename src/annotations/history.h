@@ -17,11 +17,6 @@ public:
         bool redoListChanged = false;
     };
 
-    struct ItemReplacedResult {
-        HistoryItem::shared_ptr item;
-        bool redoListChanged = false;
-    };
-
     qsizetype undoDepth() const;
     qsizetype redoDepth() const;
     HistoryItem::shared_ptr currentItem() const;
@@ -50,6 +45,9 @@ public:
     ListsChangedResult removeLayer(LayerId id);
     ListsChangedResult reorderLayer(LayerId id, qsizetype index);
     ListsChangedResult commit(HistoryTransaction transaction);
+    // Replace the whole rasters in a raster change by the pixels it changed (AutoJoinLayer::Patch)
+    // when both rasters lie on one pixel grid. Leaves the change as it is otherwise.
+    static void compactRasterChange(AutoJoinLayer &change);
     // Remove the pending layer, if any. Never touches recorded history.
     HistoryItem::shared_ptr discardPending();
     bool undo();

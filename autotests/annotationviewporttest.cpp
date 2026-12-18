@@ -9,6 +9,10 @@
 #include <QSignalSpy>
 #include <QTest>
 #include <QWheelEvent>
+#include <QtMath>
+
+#include <cmath>
+#include <memory>
 
 namespace
 {
@@ -106,6 +110,18 @@ std::unique_ptr<QObject> loadTool(QQmlEngine &engine, const QString &name, Annot
     }
     return instance;
 }
+
+// The real selection tool from the QML module, over the whole canvas.
+std::unique_ptr<QObject> loadSelectionTool(QQmlEngine &engine, CanvasView &view)
+{
+    return loadTool(engine, QStringLiteral("AnnotationSelectionTool"), view.viewport);
+}
+
+LayerId baseLayer(AnnotationDocument &document)
+{
+    auto *model = document.layerModel();
+    return model->index(model->rowCount() - 1).data(LayerModel::LayerIdRole).toULongLong();
+}
 }
 
 class AnnotationViewportTest : public QObject
@@ -128,6 +144,12 @@ private Q_SLOTS:
     void hoverOutlineFollowsLayerIdentity();
     void textEditorGivesWayToGroupsAndHandles();
     void verticalTextEditorFollowsTheDocumentLayout();
+    void moveFollowsAndCancels();
+    void frozenSelectionLetsDragsThrough();
+    void emptyTextDoesNotStrandMoves();
+    void deleteRemovesSelectedText();
+    void ctrlResizeFollowsThePointer();
+    void rotateHandleKeepsItsPivot();
 };
 
 void AnnotationViewportTest::selectedBoundsDragTakesPriorityButClickPicksTopmost()
@@ -703,6 +725,215 @@ void AnnotationViewportTest::verticalTextEditorFollowsTheDocumentLayout()
     // Typing still goes through the TextArea into the object.
     QTest::keyClick(&view.window, Qt::Key_X);
     QCOMPARE(document.selectedItemWrapper()->text(), QStringLiteral("ABC\nDx"));
+}
+
+void AnnotationViewportTest::moveFollowsAndCancels()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    const auto red = rectangle(document, {20, 20, 65, 50}, Qt::red);
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.selectLayer(red);
+    CanvasView view(document);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+    const auto before = document.renderToImage();
+    const auto depth = document.undoStackDepth();
+
+    // The dashed outline follows a single object while it is dragged, not only after release.
+    QTest::mousePress(&view.window, Qt::LeftButton, {}, {35, 40});
+    QTest::mouseMove(&view.window, {85, 90});
+    QVERIFY(document.selectionPath().contains(QPointF(120, 110)));
+    QVERIFY(!document.selectionPath().contains(QPointF(25, 25)));
+    // Esc puts it back and records nothing, as it does in a transform session.
+    QTest::keyClick(&view.window, Qt::Key_Escape);
+    QTest::mouseRelease(&view.window, Qt::LeftButton, {}, {85, 90});
+    QCOMPARE(document.renderToImage(), before);
+    QCOMPARE(document.undoStackDepth(), depth);
+    QCOMPARE(document.selectedLayerId(), red);
+
+    // With no tool, the viewport takes no input: Shift+right does not move anything either.
+    document.tool()->setType(AnnotationTool::NoTool);
+    view.drag({35, 40}, {85, 90}, Qt::RightButton, Qt::ShiftModifier);
+    QCOMPARE(document.renderToImage(), before);
+    QCOMPARE(document.undoStackDepth(), depth);
+
+    // A command issued mid-drag records the move first, then acts on the moved layer.
+    document.tool()->setType(AnnotationTool::SelectTool);
+    QTest::mousePress(&view.window, Qt::LeftButton, {}, {35, 40});
+    QTest::mouseMove(&view.window, {85, 90});
+    document.rasterizeLayer(red);
+    QTest::mouseRelease(&view.window, Qt::LeftButton, {}, {85, 90});
+    QCOMPARE(document.undoStackDepth(), depth + 2);
+    QCOMPARE(document.renderToImage().pixelColor(120, 110), QColor(Qt::red));
+    QCOMPARE(document.renderToImage().pixelColor(25, 25), QColor(Qt::white));
+    QCOMPARE(document.layerModel()->index(0).data(LayerModel::KindRole).toInt(), static_cast<int>(LayerKind::Raster));
+    document.undo();
+    document.undo();
+    QCOMPARE(document.renderToImage(), before);
+}
+
+void AnnotationViewportTest::frozenSelectionLetsDragsThrough()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    const auto blue = rectangle(document, {55, 25, 40, 30}, Qt::blue);
+    document.tool()->setType(AnnotationTool::SelectTool);
+    // The locked screenshot, chosen in the Layers panel, covers the whole canvas.
+    document.selectLayer(baseLayer(document));
+    CanvasView view(document);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+    const auto depth = document.undoStackDepth();
+    view.drag({65, 40}, {115, 90});
+    QCOMPARE(document.selectedLayerId(), blue);
+    QCOMPARE(document.renderToImage().pixelColor(115, 90), QColor(Qt::blue));
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+
+    // A drag from empty canvas starts a rubber band rather than a refused move.
+    document.selectLayer(baseLayer(document));
+    QTest::mousePress(&view.window, Qt::LeftButton, {}, {10, 10});
+    QTest::mouseMove(&view.window, {200, 160});
+    QVERIFY(view.viewport.rubberBandActive());
+    QTest::mouseRelease(&view.window, Qt::LeftButton, {}, {200, 160});
+    QCOMPARE(document.selectedLayerId(), blue);
+}
+
+void AnnotationViewportTest::emptyTextDoesNotStrandMoves()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    rectangle(document, {20, 20, 40, 30}, Qt::red);
+    CanvasView view(document);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+
+    // A Text click that is never typed into, then Shift+right on the rectangle.
+    document.tool()->setType(AnnotationTool::TextTool);
+    view.click({150, 120});
+    const auto depth = document.undoStackDepth();
+    view.drag({30, 30}, {80, 80}, Qt::RightButton, Qt::ShiftModifier);
+    QCOMPARE(document.undoStackDepth(), depth + 1);
+    QCOMPARE(document.renderToImage().pixelColor(80, 80), QColor(Qt::red));
+
+    // The same, leaving the text box by switching to Select.
+    view.click({150, 120});
+    document.tool()->setType(AnnotationTool::SelectTool);
+    view.drag({80, 80}, {130, 130});
+    QCOMPARE(document.undoStackDepth(), depth + 2);
+    QCOMPARE(document.renderToImage().pixelColor(130, 130), QColor(Qt::red));
+    document.undo();
+    QCOMPARE(document.renderToImage().pixelColor(80, 80), QColor(Qt::red));
+}
+
+void AnnotationViewportTest::deleteRemovesSelectedText()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    const auto red = rectangle(document, {20, 20, 30, 30}, Qt::red);
+    document.tool()->setType(AnnotationTool::TextTool);
+    document.beginItem({120, 60});
+    const auto text = document.selectedLayerId();
+    document.selectedItemWrapper()->setText(QStringLiteral("Hello"));
+    document.finishItem();
+    document.tool()->setType(AnnotationTool::SelectTool);
+    CanvasView view(document);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+    const auto before = document.renderToImage();
+    const auto layers = document.layerCount();
+
+    // The text alone, then a group whose primary member is the text.
+    for (const bool group : {false, true}) {
+        document.selectLayer(text);
+        if (group) {
+            document.toggleLayerSelection(red);
+            document.toggleLayerSelection(text);
+            document.toggleLayerSelection(text);
+        }
+        QCOMPARE(document.primaryLayerId(), text);
+        QTest::keyClick(&view.window, Qt::Key_Delete);
+        QCOMPARE(document.layerCount(), layers - (group ? 2 : 1));
+        document.undo();
+        QCOMPARE(document.layerCount(), layers);
+        QCOMPARE(document.renderToImage(), before);
+    }
+}
+
+void AnnotationViewportTest::ctrlResizeFollowsThePointer()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    const auto id = rectangle(document, {40, 40, 60, 40}, Qt::red);
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.selectLayer(id);
+    CanvasView view(document);
+    QQmlEngine engine;
+    const auto selection = loadSelectionTool(engine, view);
+    QVERIFY(selection);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+
+    const auto bounds = document.selectionGeometryBounds();
+    QVERIFY(document.beginSelectionTransform());
+    QTRY_VERIFY(selection->property("showTransform").toBool());
+    const QPoint edge(qRound(document.selectionBounds().right()) + 1, qRound(bounds.center().y()));
+    QTest::mousePress(&view.window, Qt::LeftButton, Qt::ControlModifier, edge);
+    QVERIFY(selection->property("dragging").toBool());
+    for (int i = 1; i <= 4; ++i) {
+        QTest::mouseEvent(QTest::MouseMove, &view.window, Qt::NoButton, Qt::ControlModifier, edge + QPoint(3 * i, 0));
+    }
+    QTest::mouseRelease(&view.window, Qt::LeftButton, Qt::ControlModifier, edge + QPoint(12, 0));
+    // Ctrl resizes about the centre: the grabbed edge follows the pointer 12 px, the other
+    // edge moves 12 px the other way.
+    const auto resized = document.selectionGeometryBounds();
+    QVERIFY2(std::abs(resized.right() - (bounds.right() + 12)) < 1, qPrintable(QString::number(resized.right())));
+    QVERIFY2(std::abs(resized.left() - (bounds.left() - 12)) < 1, qPrintable(QString::number(resized.left())));
+    QCOMPARE(resized.height(), bounds.height());
+    QTest::keyClick(&view.window, Qt::Key_Escape);
+    QCOMPARE(document.selectionGeometryBounds(), bounds);
+}
+
+void AnnotationViewportTest::rotateHandleKeepsItsPivot()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    // An L-shaped group: its bounding box centre moves as it turns.
+    const auto large = rectangle(document, {50, 40, 100, 8}, Qt::red);
+    const auto small = rectangle(document, {50, 48, 8, 60}, Qt::blue);
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.selectLayer(large);
+    document.toggleLayerSelection(small);
+    CanvasView view(document);
+    QQmlEngine engine;
+    const auto selection = loadSelectionTool(engine, view);
+    QVERIFY(selection);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+    QVERIFY(document.beginSelectionTransform());
+    QTRY_VERIFY(selection->property("showTransform").toBool());
+
+    QQuickItem *rotate = nullptr;
+    for (auto *item : selection->findChildren<QQuickItem *>()) {
+        if (item->property("rotating").toBool() && item->isVisible()) {
+            rotate = item;
+        }
+    }
+    QVERIFY(rotate);
+    const auto initial = document.selectionGeometryBounds();
+    const auto pivot = initial.center();
+    const auto press = rotate->mapToScene(QPointF(rotate->width() / 2, rotate->height() / 2));
+    const auto arm = press - pivot;
+    QTest::mousePress(&view.window, Qt::LeftButton, {}, press.toPoint());
+    QVERIFY(selection->property("dragging").toBool());
+    for (int step = 1; step <= 18; ++step) {
+        const qreal angle = qDegreesToRadians(5.0 * step);
+        const QPointF turned(arm.x() * std::cos(angle) - arm.y() * std::sin(angle), arm.x() * std::sin(angle) + arm.y() * std::cos(angle));
+        QTest::mouseMove(&view.window, (pivot + turned).toPoint());
+    }
+    // A quarter turn about the pivot swaps the uneven box's sides and leaves it centred there.
+    const auto turnedBounds = document.selectionGeometryBounds();
+    const auto centre = turnedBounds.center();
+    QVERIFY2(QLineF(centre, pivot).length() < 2, qPrintable(QStringLiteral("%1,%2 vs %3,%4").arg(centre.x()).arg(centre.y()).arg(pivot.x()).arg(pivot.y())));
+    QVERIFY(std::abs(turnedBounds.width() - initial.height()) < 2);
+    QVERIFY(std::abs(turnedBounds.height() - initial.width()) < 2);
+    QTest::mouseRelease(&view.window, Qt::LeftButton, {}, (pivot + QPointF(-arm.y(), arm.x())).toPoint());
+    QTest::keyClick(&view.window, Qt::Key_Escape);
+    QCOMPARE(document.selectionGeometryBounds(), initial);
 }
 
 QTEST_MAIN(AnnotationViewportTest)
