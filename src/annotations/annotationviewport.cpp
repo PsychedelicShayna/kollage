@@ -714,7 +714,10 @@ void AnnotationViewport::mouseUngrabEvent()
 
 void AnnotationViewport::wheelEvent(QWheelEvent *event)
 {
-    if (d->shouldIgnoreInput() || d->isPressed || !event->modifiers().testFlag(Qt::AltModifier) || event->angleDelta().y() == 0) {
+    // Qt's xcb backend transposes Alt+wheel into a horizontal delta, so accept either axis, vertical first.
+    const QPoint angleDelta = event->angleDelta();
+    const int delta = angleDelta.y() != 0 ? angleDelta.y() : angleDelta.x();
+    if (d->shouldIgnoreInput() || d->isPressed || !event->modifiers().testFlag(Qt::AltModifier) || delta == 0) {
         QQuickItem::wheelEvent(event);
         return;
     }
@@ -734,7 +737,7 @@ void AnnotationViewport::wheelEvent(QWheelEvent *event)
         d->overlapCycleIndex = hits.indexOf(selected);
     }
 
-    const int step = event->angleDelta().y() < 0 ? 1 : -1;
+    const int step = delta < 0 ? 1 : -1;
     if (d->overlapCycleIndex < 0) {
         d->overlapCycleIndex = step > 0 ? 0 : hits.size() - 1;
     } else {

@@ -134,6 +134,7 @@ private Q_SLOTS:
     void groupTransformSurvivesSuccessiveDragsAndCancels();
     void transformHandlesTrackThePointer();
     void shiftRightMovesOnlyHitWithoutSelecting();
+    void altWheelCyclesOverlapsOnEitherAxis();
     void mismatchedReleaseDoesNotFinishCreation();
     void rejectedPressDoesNotClearSelectionAndCanRetry();
     void textToolReusesPropertyLockedText();
@@ -372,6 +373,47 @@ void AnnotationViewportTest::shiftRightMovesOnlyHitWithoutSelecting()
     QCoreApplication::sendEvent(&view.window, &wheel);
     QCOMPARE(document.selectedLayerId(), blue);
     QCOMPARE(view.viewport.overlapCycleTotal(), 2);
+}
+
+void AnnotationViewportTest::altWheelCyclesOverlapsOnEitherAxis()
+{
+    AnnotationDocument document;
+    setUpCanvas(document);
+    const auto bottom = rectangle(document, {20, 20, 60, 60}, Qt::red);
+    const auto middle = rectangle(document, {30, 30, 60, 60}, Qt::green);
+    const auto top = rectangle(document, {40, 40, 60, 60}, Qt::blue);
+    document.tool()->setType(AnnotationTool::SelectTool);
+    document.deselectItem();
+    CanvasView view(document);
+    QVERIFY(QTest::qWaitForWindowExposed(&view.window));
+
+    const QPoint overlap(55, 55);
+    const auto wheel = [&](QPoint delta, Qt::KeyboardModifiers modifiers = Qt::AltModifier) {
+        QWheelEvent event(overlap, view.window.mapToGlobal(overlap), {}, delta, Qt::NoButton, modifiers, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(&view.window, &event);
+        return event.isAccepted();
+    };
+
+    QVERIFY(wheel({-120, 0}));
+    QCOMPARE(document.selectedLayerId(), top);
+    QCOMPARE(view.viewport.overlapCycleCurrent(), 1);
+    QCOMPARE(view.viewport.overlapCycleTotal(), 3);
+    QVERIFY(wheel({-120, 0}));
+    QCOMPARE(document.selectedLayerId(), middle);
+    QVERIFY(wheel({120, 0}));
+    QCOMPARE(document.selectedLayerId(), top);
+    QVERIFY(wheel({0, 120}));
+    QCOMPARE(document.selectedLayerId(), bottom);
+    QVERIFY(wheel({120, -120})); // A vertical delta takes priority when both are present.
+    QCOMPARE(document.selectedLayerId(), top);
+    QCOMPARE(view.viewport.overlapCycleCurrent(), 1);
+
+    QVERIFY(!wheel({-120, 0}, Qt::NoModifier));
+    QCOMPARE(document.selectedLayerId(), top);
+    QVERIFY(!wheel({0, -120}, Qt::ControlModifier));
+    QCOMPARE(document.selectedLayerId(), top);
+    QVERIFY(!wheel({}));
+    QCOMPARE(document.selectedLayerId(), top);
 }
 
 void AnnotationViewportTest::mismatchedReleaseDoesNotFinishCreation()
