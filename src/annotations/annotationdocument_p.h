@@ -212,6 +212,13 @@ public:
     void restoreCommittedCanvas();
     // Render the layers [first, end) within bounds into a new image; null on allocation failure.
     QImage bakeRange(qsizetype first, qsizetype end, const QRectF &bounds) const;
+    // Give a flattened span [first, end) the pixels the separate layers composited onto what lies
+    // under them now, where 8-bit rounding differs and the raster can hold the difference. Limits:
+    // a pixel is corrected only by at most one level per colour channel, at unchanged alpha and
+    // within valid premultiplied values; nothing is corrected when the document is rotated, scaled
+    // or off the pixel grid, or when a visible highlighter above the span overlaps it. Exactness
+    // holds for what lies under the span at merge time, not for a later change beneath it.
+    void matchDirectComposition(QImage &pixels, qsizetype first, qsizetype end, const QRectF &bounds) const;
     static void makeRaster(LayerRecord &layer, const QRectF &bounds, const QImage &pixels);
     // The rectangle of a raster layer whose pixels lie exactly on the document's pixel grid.
     std::optional<QRectF> alignedRasterRect(const LayerRecord &layer) const;

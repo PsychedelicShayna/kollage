@@ -9,6 +9,7 @@
 
 #include <QFile>
 #include <QGuiApplication>
+#include <QLineF>
 #include <QQuickWindow>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -37,6 +38,10 @@ private Q_SLOTS:
     void canvasGrowthIsAtomicAndPixelAligned();
     void multiSelectionIsAtomicAndRestored();
     void contiguousMergeIsPixelExactAndUndoable();
+    void joinPreservesAntialiasedEdges_data();
+    void joinPreservesAntialiasedEdges();
+    void joinPreservesPixelateSample();
+    void joinPreservesOverlappingFills();
     void screenshotLayerShipsLocked();
     void pushingLayersGrowsCanvas();
     void reselectingAnObjectExposesItsProperties();
@@ -635,6 +640,179 @@ void AnnotationModelTest::contiguousMergeIsPixelExactAndUndoable()
     QVERIFY(nonContiguous.canMergeSelection());
     nonContiguous.undo();
     QVERIFY(!nonContiguous.canMergeSelection());
+}
+
+void AnnotationModelTest::joinPreservesAntialiasedEdges_data()
+{
+    QTest::addColumn<QColor>("baseColor");
+    QTest::addColumn<QLineF>("highlight");
+    QTest::addColumn<int>("dpr");
+    const QLineF outside(100, 420, 700, 420);
+    QTest::newRow("white") << QColor(Qt::white) << outside << 1;
+    QTest::newRow("red") << QColor(Qt::red) << outside << 1;
+    QTest::newRow("light-gray") << QColor(240, 240, 240) << outside << 1;
+    QTest::newRow("dark-gray") << QColor(43, 43, 43) << outside << 1;
+    QTest::newRow("blue-gray") << QColor(24, 57, 91) << outside << 1;
+    QTest::newRow("transparent") << QColor(Qt::transparent) << outside << 1;
+    QTest::newRow("gap") << QColor(Qt::white) << QLineF(310, 200, 360, 200) << 1;
+    // Yellow preserves the red channel at the diamond's affected edge pixels (444,204) and (445,203).
+    QTest::newRow("across-diamond") << QColor(Qt::white) << QLineF(430, 204, 465, 204) << 1;
+    QTest::newRow("high-dpi") << QColor(Qt::white) << outside << 2;
+}
+
+void AnnotationModelTest::joinPreservesAntialiasedEdges()
+{
+    QFETCH(QColor, baseColor);
+    QFETCH(QLineF, highlight);
+    QFETCH(int, dpr);
+    AnnotationDocument document;
+    QImage base(800 * dpr, 500 * dpr, QImage::Format_ARGB32_Premultiplied);
+    base.setDevicePixelRatio(dpr);
+    base.fill(baseColor);
+    QVERIFY(document.setBaseImage(base));
+    const auto baseId = document.layerModel()->index(0).data(LayerModel::LayerIdRole).toULongLong();
+    auto *tool = document.tool();
+    const auto draw = [&](AnnotationTool::Tool type, QPointF from, QPointF to) {
+        tool->setType(type);
+        tool->setFillColor(Qt::red);
+        tool->setStrokeColor(Qt::black);
+        tool->setStrokeWidth(2);
+        tool->setShadow(true);
+        document.beginItem(from);
+        document.continueItem(to);
+        document.finishItem();
+        return document.selectedLayerId();
+    };
+    const auto rectangle = draw(AnnotationTool::RectangleTool, {88, 92}, {251, 227});
+    const auto diamond = draw(AnnotationTool::DiamondTool, {422, 149}, {592, 299});
+    // The editable highlighter stays above the join, including when it crosses the gap or a shape.
+    document.setStrokesAsLayers(true);
+    tool->setType(AnnotationTool::HighlighterTool);
+    tool->setStrokeWidth(4);
+    tool->setStrokeColor(Qt::yellow);
+    document.beginItem(highlight.p1());
+    document.continueItem(highlight.p2());
+    document.finishItem();
+    const auto highlightId = document.selectedLayerId();
+    QVERIFY(highlightId);
+    document.deselectItem();
+    document.setLayerHidden(baseId, true);
+    const auto coverage = document.annotationsImage().convertToFormat(QImage::Format_Alpha8);
+    document.setLayerHidden(baseId, false);
+    document.selectLayer(rectangle);
+    document.toggleLayerSelection(diamond);
+    const auto rgba = [&] {
+        return document.renderToImage().convertToFormat(QImage::Format_RGBA8888);
+    };
+    const auto before = rgba();
+    const QPoint centre(507 * dpr, 224 * dpr);
+    const QPoint gap(350 * dpr, 200 * dpr);
+    QCOMPARE(before.pixelColor(centre), QColor(Qt::red));
+    const auto merged = document.mergeSelectedItems();
+    QVERIFY(merged);
+    QCOMPARE(document.layerCount(), 3);
+    QCOMPARE(document.layerModel()->data(document.layerModel()->index(1), LayerModel::LayerIdRole).toULongLong(), merged);
+    QCOMPARE(document.layerModel()->index(1).data(LayerModel::KindRole).toInt(), int(LayerKind::Raster));
+    QCOMPARE(rgba(), before);
+    document.undo();
+    QCOMPARE(document.layerCount(), 4);
+    QCOMPARE(rgba(), before);
+    document.redo();
+    QCOMPARE(rgba(), before);
+
+    // Neither the space between the shapes nor the partially covered edges may absorb the base.
+    document.setLayerHidden(baseId, true);
+    QCOMPARE(document.annotationsImage().convertToFormat(QImage::Format_Alpha8), coverage);
+    document.setLayerHidden(highlightId, true);
+    QCOMPARE(rgba().pixelColor(gap).alpha(), 0);
+    document.selectLayer(merged);
+    tool->setType(AnnotationTool::EraserTool);
+    tool->setStrokeWidth(10);
+    document.beginItem({490, 224});
+    document.continueItem({520, 224});
+    document.finishItem();
+    QCOMPARE(rgba().pixelColor(centre).alpha(), 0);
+    document.undo();
+    QCOMPARE(rgba().pixelColor(centre), QColor(Qt::red));
+    // A new canvas colour shows through the gaps: no copy of the old base sits in the raster.
+    document.setCanvasBackground(Qt::green);
+    QCOMPARE(rgba().pixelColor(gap), QColor(Qt::green));
+    QCOMPARE(rgba().pixelColor(300 * dpr, 260 * dpr), QColor(Qt::green));
+}
+
+// Keep the whole overlap uniform: even a cosmetic outline would add another translucent pass.
+static LayerId drawJoinFill(AnnotationDocument &document, const QColor &color)
+{
+    auto *tool = document.tool();
+    tool->setType(AnnotationTool::RectangleTool);
+    const bool hadShadow = tool->hasShadow();
+    tool->setShadow(false);
+    tool->setStrokeColor(Qt::transparent);
+    tool->setFillColor(color);
+    document.beginItem({16, 16});
+    document.continueItem({80, 80});
+    document.finishItem();
+    tool->setShadow(hadShadow);
+    return document.selectedLayerId();
+}
+
+void AnnotationModelTest::joinPreservesPixelateSample()
+{
+    AnnotationDocument document;
+    QImage base(96, 96, QImage::Format_ARGB32_Premultiplied);
+    base.fill(QColor(128, 128, 128, 4)); // Premultiplied gray 2, alpha 4.
+    QVERIFY(document.setBaseImage(base));
+    document.setCanvasBackground(Qt::white);
+    const auto lower = drawJoinFill(document, QColor(2, 2, 2, 128));
+    const auto upper = drawJoinFill(document, QColor(2, 2, 2, 128));
+    const auto paint = document.createRasterLayer();
+    QVERIFY(paint);
+
+    // Pixelate samples the stack over white, then bakes the result on release. Repeat the
+    // gesture above the joined layers rather than comparing an already frozen effect tile.
+    const auto pixelate = [&] {
+        document.selectLayer(paint);
+        document.tool()->setType(AnnotationTool::PixelateTool);
+        document.tool()->setStrength(1);
+        document.beginItem({8, 8});
+        document.continueItem({88, 88});
+        QCOMPARE(document.layerModel()->index(0).data(LayerModel::KindRole).toInt(), int(LayerKind::Pixelate));
+    };
+    pixelate();
+    const auto before = document.renderToImage();
+    QCOMPARE(before.pixelColor(48, 48), QColor(64, 64, 64));
+    document.finishItem();
+    QCOMPARE(document.renderToImage(), before);
+    document.undo();
+    document.selectLayer(lower);
+    document.toggleLayerSelection(upper);
+    QVERIFY(document.mergeSelectedItems());
+    pixelate();
+    QCOMPARE(document.renderToImage(), before);
+    document.finishItem();
+    QCOMPARE(document.renderToImage(), before);
+}
+
+void AnnotationModelTest::joinPreservesOverlappingFills()
+{
+    AnnotationDocument document;
+    QImage base(96, 96, QImage::Format_ARGB32_Premultiplied);
+    base.fill(QColor(208, 208, 208));
+    QVERIFY(document.setBaseImage(base));
+    QVERIFY(document.resizeCanvas({-7, -5, 103, 101}));
+    const auto lower = drawJoinFill(document, QColor(26, 26, 26, 155));
+    const auto upper = drawJoinFill(document, QColor(0, 0, 0, 9));
+    document.selectLayer(lower);
+    document.toggleLayerSelection(upper);
+    // Separate passes round to 95; the transparent bake (gray 15, alpha 159) lands at 93.
+    const auto before = document.renderToImage();
+    QCOMPARE(before.pixelColor(55, 53), QColor(95, 95, 95));
+    QVERIFY(document.mergeSelectedItems());
+    QCOMPARE(document.renderToImage(), before);
+    document.undo();
+    QCOMPARE(document.renderToImage(), before);
+    document.redo();
+    QCOMPARE(document.renderToImage(), before);
 }
 
 void AnnotationModelTest::layerModelTracksSelectionAndReorder()
