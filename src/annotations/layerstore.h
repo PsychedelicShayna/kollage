@@ -173,6 +173,21 @@ struct AutoJoinLayer {
     LayerRecord before;
     LayerRecord after;
     LayerId strokeId = 0;
+    // Painting into a raster layer changes a small part of it. When set, before and after carry
+    // no pixels: each raster is rebuilt from the live layer and the changed pixels, so a stroke
+    // costs its own area in history instead of a copy of the whole layer.
+    struct Patch {
+        // Device pixels of the two rasters, and where the before raster sits in the after one.
+        QSize beforeSize;
+        QSize afterSize;
+        QPoint offset;
+        // The changed pixels, in after-raster coordinates, as they were and as they became.
+        // Outside the before raster the old values are transparent.
+        QRect rect;
+        QImage beforePixels;
+        QImage afterPixels;
+    };
+    std::optional<Patch> patch;
 };
 
 struct SetLayerState {

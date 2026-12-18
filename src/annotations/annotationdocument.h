@@ -260,10 +260,12 @@ public:
 
     /*!
      * \qmlmethod void AnnotationDocument::undo()
+     * During a placement, transform session or ordinary move, undo cancels that and nothing more.
      */
     Q_INVOKABLE void undo();
     /*!
      * void AnnotationDocument::redo()
+     * Does nothing while a placement, transform session, move or gesture is still open.
      */
     Q_INVOKABLE void redo();
 
@@ -289,6 +291,8 @@ public:
     Q_INVOKABLE void deselectItem();
     /*!
      * \qmlmethod void AnnotationDocument::deleteSelectedItem()
+     * Delete every selected, unlocked layer as one undo step. During a placement it removes the
+     * image being placed instead, as Esc would.
      */
     Q_INVOKABLE void deleteSelectedItem();
     Q_INVOKABLE void toggleItemSelection(const QRectF &rect);

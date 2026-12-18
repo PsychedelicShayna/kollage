@@ -296,6 +296,11 @@ public:
         if ((!std::isfinite(delta.x()) || delta.x() == 0) && (!std::isfinite(delta.y()) || delta.y() == 0)) {
             return {};
         }
+        if (centerResize) {
+            // Both opposite edges move, so the grabbed edge follows the pointer only if the size
+            // changes by twice the pointer's movement.
+            delta *= 2;
+        }
 
         const auto pathSize = linear.mapRect(document->selectionGeometryBounds()).size();
         const bool leftEdge = (edges & Qt::LeftEdge) != 0;

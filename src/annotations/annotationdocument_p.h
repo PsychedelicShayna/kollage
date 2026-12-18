@@ -34,8 +34,9 @@ public:
     }
 
     void setSelectedItem(const HistoryItem::const_shared_ptr &item);
-    // Resets the selected item, temp item and options.
-    bool reset();
+    // Resets the selected item, temp item and options. A caller about to repaint the whole
+    // canvas passes repaint = false so the reset is not announced as an edit of its own.
+    bool reset(bool repaint = true);
     // Whether the wrapped layer's geometry and style may change (D32 property and layer lock).
     bool canEditProperties() const;
     // Whether the wrapped layer's text may change (D32 content and layer lock).
@@ -149,29 +150,31 @@ public:
     };
     std::optional<PreparedCanvas> prepareCanvas(const CanvasState &state) const;
     void applyCanvas(PreparedCanvas prepared, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
-    // prepareCanvas() followed by applyCanvas(); false leaves the document as it was.
-    bool setCanvas(const QRectF &rect, qreal dpr, const std::optional<QMatrix4x4> &newTransform = std::nullopt);
     // An empty document: no canvas, no images.
     void resetCanvas();
+    // Drop the selection, sessions and preview copies without recording any of them, for
+    // replacing the layer stack wholesale (setBaseImage, clearAnnotations). Returns whether a
+    // transform session or placement ended, which the caller announces.
+    bool dropUncommittedState();
     CanvasState canvasState() const;
     std::optional<CanvasState> grownCanvasForItem(const HistoryItem &item) const;
     // Bring the canvas in line with history after a traversal. Returns false when it cannot be
     // allocated, in which case the caller rolls the traversal back.
     bool syncCanvasToHistory(const std::optional<QMatrix4x4> &transform);
-
-    // Set the transform that should apply to the base and annotation images.
-    // The canvasRect's position should not be included in the transform as a translation even
-    // though it will often be applied to this transform as a translation when processing input
-    // and rendering. The reason why is that crops are a separate kind of operation. We may also
-    // want to support expanding the canvas to be larger than the base image in the future. This
-    // would require using the a translation to move the base image around in the canvas area.
-    void setTransform(const QMatrix4x4 &newTransform);
+    // Begin a pending layer, placed directly above its paint target when it will be burned in.
+    HistoryItem::shared_ptr beginPendingLayer(const HistoryItem::shared_ptr &item, const PaintPlan &plan);
 
     HistoryItem::shared_ptr popCurrentItem();
     // Settle whatever stands between the document and a new transaction: a placement is placed,
     // a gesture left without its release is finished through its own plan, and an item the user
     // never gave content (an empty text box) is discarded. Returns whether the pending slot is free.
     bool discardPendingScaffolding();
+    // Record every open edit before a command acts on the document: a transform session or
+    // placement, an ordinary move, an uncommitted property edit, then pending scaffolding.
+    bool settleOpenEdits();
+    // Whether every layer in ids may be moved on the canvas (D30/D32): present, visible and not
+    // property-locked.
+    bool canMove(const QList<LayerId> &ids) const;
     // Every lock change goes through here so the observers that depend on locks, including
     // merge availability, are told in one place.
     void notifyLayerLocksChanged();
