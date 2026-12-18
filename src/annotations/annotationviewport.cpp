@@ -13,6 +13,7 @@
 #include <QPointer>
 #include <QQuickWindow>
 #include <QSGImageNode>
+#include <QSGRectangleNode>
 #include <QScreen>
 #include <QStyleHints>
 
@@ -100,23 +101,43 @@ static QRectF forgivingHitRect(const QPointF &position)
 
 class AnnotationViewportNode : public QSGNode
 {
-    QSGImageNode *m_baseImageNode;
+    QSGRectangleNode *m_backgroundNode;
+    QSGImageNode *m_backgroundImageNode = nullptr;
     QSGImageNode *m_annotationsNode;
 
 public:
-    AnnotationViewportNode(QSGImageNode *baseImageNode, QSGImageNode *annotationsNode)
+    AnnotationViewportNode(QSGRectangleNode *backgroundNode, QSGImageNode *annotationsNode)
         : QSGNode()
-        , m_baseImageNode(baseImageNode)
+        , m_backgroundNode(backgroundNode)
         , m_annotationsNode(annotationsNode)
     {
-        baseImageNode->setOwnsTexture(true);
-        appendChildNode(baseImageNode);
+        appendChildNode(backgroundNode);
         annotationsNode->setOwnsTexture(true);
         appendChildNode(annotationsNode);
     }
-    QSGImageNode *baseImageNode() const
+    QSGRectangleNode *backgroundNode() const
     {
-        return m_baseImageNode;
+        return m_backgroundNode;
+    }
+    // Only a view that runs past the canvas needs the background as a texture.
+    QSGImageNode *backgroundImageNode(QQuickWindow *window)
+    {
+        if (!m_backgroundImageNode) {
+            m_backgroundImageNode = window->createImageNode();
+            m_backgroundImageNode->setOwnsTexture(true);
+            m_backgroundImageNode->setFiltering(QSGTexture::Linear);
+            m_backgroundImageNode->setMipmapFiltering(QSGTexture::Linear);
+            insertChildNodeBefore(m_backgroundImageNode, m_annotationsNode);
+        }
+        return m_backgroundImageNode;
+    }
+    void dropBackgroundImage()
+    {
+        if (m_backgroundImageNode) {
+            removeChildNode(m_backgroundImageNode);
+            delete m_backgroundImageNode;
+            m_backgroundImageNode = nullptr;
+        }
     }
     QSGImageNode *annotationsNode() const
     {
@@ -828,13 +849,11 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
     const auto window = this->window();
     auto node = static_cast<AnnotationViewportNode *>(oldNode);
     if (!node) {
-        node = new AnnotationViewportNode(window->createImageNode(), //
+        node = new AnnotationViewportNode(window->createRectangleNode(), //
                                           window->createImageNode());
-        node->baseImageNode()->setFiltering(QSGTexture::Linear);
         node->annotationsNode()->setFiltering(QSGTexture::Linear);
         // Setting the mipmap filter type also enables mipmaps.
         // Super useful for scaling down smoothly.
-        node->baseImageNode()->setMipmapFiltering(QSGTexture::Linear);
         node->annotationsNode()->setMipmapFiltering(QSGTexture::Linear);
     }
 
@@ -857,12 +876,6 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
         return image.scaled(windowImageSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     };
 
-    auto baseImageNode = node->baseImageNode();
-    if (!baseImageNode->texture() || d->repaintBaseImage) {
-        baseImageNode->setTexture(window->createTextureFromImage(getImage(d->document->canvasBackgroundImage())));
-        d->repaintBaseImage = false;
-    }
-
     auto annotationsNode = node->annotationsNode();
     if (!annotationsNode->texture() || d->repaintAnnotations) {
         annotationsNode->setTexture(window->createTextureFromImage(getImage(d->document->annotationsImage())));
@@ -880,8 +893,31 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
         }
     };
 
-    setupImageNode(baseImageNode);
     setupImageNode(annotationsNode);
+
+    // The canvas background is one colour (AnnotationDocumentPrivate::prepareCanvas fills it),
+    // so it is drawn as a rectangle where the annotations texture lies, instead of as a second
+    // full-size texture to upload, mipmap and sample every frame. Rounding can make the viewed
+    // part of the canvas reach past it; the copy leaves that overhang transparent, and filtering
+    // under any scale turns it into a partly transparent edge. Only then is the background still
+    // drawn from a texture, the same one as before.
+    const auto background = d->document->canvasBackgroundImage();
+    QRectF backgroundRect;
+    if (!background.isNull() && !imageView.isEmpty() && !background.rect().contains(imageView)) {
+        auto backgroundImageNode = node->backgroundImageNode(window);
+        if (!backgroundImageNode->texture() || d->repaintBaseImage) {
+            backgroundImageNode->setTexture(window->createTextureFromImage(getImage(background)));
+        }
+        setupImageNode(backgroundImageNode);
+    } else {
+        node->dropBackgroundImage();
+        if (!background.isNull()) {
+            backgroundRect = annotationsNode->rect();
+        }
+    }
+    d->repaintBaseImage = false;
+    node->backgroundNode()->setRect(backgroundRect);
+    node->backgroundNode()->setColor(d->document->canvasBackground());
 
     return node;
 }
