@@ -210,6 +210,8 @@ public:
     // it back when the session ends without being recorded.
     bool growCanvasToPreview();
     void restoreCommittedCanvas();
+    // Show the canvas history has committed; false when it cannot be allocated.
+    bool showCommittedCanvas();
     // Render the layers [first, end) within bounds into a new image; null on allocation failure.
     QImage bakeRange(qsizetype first, qsizetype end, const QRectF &bounds) const;
     // Give a flattened span [first, end) the pixels the separate layers composited onto what lies

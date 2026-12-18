@@ -523,7 +523,7 @@ void AnnotationDocument::clearAnnotations()
     }
     // Put the shown canvas back only once the stack is rebuilt, so a canvas change announces
     // the cleared document once and the repaint below is not a second announcement.
-    d->syncCanvasToHistory(std::nullopt);
+    d->showCommittedCanvas();
     d->tool->resetNumber();
     d->setSelection({}, true, true);
     Q_EMIT layersReset();
@@ -959,10 +959,31 @@ bool AnnotationDocumentPrivate::growCanvasToPreview()
     return true;
 }
 
+bool AnnotationDocumentPrivate::showCommittedCanvas()
+{
+    const auto &canvas = history.canvasState();
+    if (canvas == canvasState()) {
+        return true;
+    }
+    if (canvas.rect.isEmpty()) {
+        // Back to before the first content: there is no canvas to allocate.
+        canvasBackground = canvas.background;
+        imageDpr = canvas.dpr;
+        resetCanvas();
+        return true;
+    }
+    auto prepared = prepareCanvas(canvas);
+    if (!prepared) {
+        return false;
+    }
+    applyCanvas(std::move(*prepared));
+    return true;
+}
+
 void AnnotationDocumentPrivate::restoreCommittedCanvas()
 {
     if (canvasState() != history.canvasState()) {
-        syncCanvasToHistory(std::nullopt);
+        showCommittedCanvas();
         canvasAnnounced = false;
     }
 }

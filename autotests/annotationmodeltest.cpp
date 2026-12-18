@@ -1423,12 +1423,15 @@ void AnnotationModelTest::enlargedRotatedRasterIsPickable()
     document.applySelectionTransform(turn);
     document.commitSelectionTransform();
     QCOMPARE(document.renderToImage().pixelColor(120, 120), QColor(Qt::red));
+    // The rasterized square includes its stroke, so its turned size is read, not assumed.
+    const auto bounds = document.selectionBounds();
+    QVERIFY(bounds.width() > 40);
     document.deselectItem();
     QVERIFY(document.itemsAt({116, 116, 8, 8}).contains(square));
     document.selectItems({118, 118, 4, 4});
     QCOMPARE(document.selectedLayerIds(), QVariantList{QVariant::fromValue(square)});
-    // Clear of the turned square, the probe still finds nothing.
-    QVERIFY(!document.itemsAt({126, 98, 4, 4}).contains(square));
+    // A corner of the bounding box lies clear of the turned square; the probe finds nothing there.
+    QVERIFY(!document.itemsAt({bounds.right() - 5, bounds.top() + 1, 4, 4}).contains(square));
 }
 
 void AnnotationModelTest::paintPreviewAndUndoFollowTheTarget()
